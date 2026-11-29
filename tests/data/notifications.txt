@@ -1,0 +1,55 @@
+Current Notification Manager state:
+  Notification List:
+    NotificationRecord(0x0f1e7a2b: pkg=com.whatsapp user=UserHandle{0} id=1 tag=null importance=4 key=0|com.whatsapp|1|null|10245: Notification(channel=individual_chat_defaults_3 shortcut=null contentView=null vibrate=null sound=null defaults=0x0 flags=0x19 color=0xff075e54 category=msg groupKey=group_key_messages actions=2 vis=PRIVATE))
+      uid=10245 userId=0
+      opPkg=com.whatsapp
+      icon=Icon(typ=RESOURCE pkg=com.whatsapp id=0x7f080a1b)
+      flags=0x19
+      pri=1
+      key=0|com.whatsapp|1|null|10245
+      notification=
+        when=1764456240000
+        extras={
+          android.title=String (Alex)
+          android.subText=null
+          android.template=String (android.app.Notification$MessagingStyle)
+          android.text=String (Are we still on for tonight?)
+          android.progress=Integer (0)
+        }
+    NotificationRecord(0x0aa1b2c3: pkg=com.whatsapp user=UserHandle{0} id=0 tag=null importance=4 key=0|com.whatsapp|0|null|10245: Notification(channel=group_chat_defaults flags=0x218 groupKey=group_key_messages))
+      uid=10245 userId=0
+      flags=0x218
+      key=0|com.whatsapp|0|null|10245
+      notification=
+        extras={
+          android.title=String (WhatsApp)
+          android.text=null
+        }
+    NotificationRecord(0x0bb2c3d4: pkg=android user=UserHandle{0} id=26 tag=null importance=2 key=0|android|26|null|1000: Notification(channel=DEVELOPER_IMPORTANT flags=0x2))
+      uid=1000 userId=0
+      flags=0x2
+      key=0|android|26|null|1000
+      notification=
+        when=1764450000000
+        extras={
+          android.title=String (USB debugging connected)
+          android.text=String (Tap to turn off USB debugging)
+        }
+    NotificationRecord(0x0cc3d4e5: pkg=com.samsung.android.messaging user=UserHandle{0} id=7 tag=null importance=4 key=0|com.samsung.android.messaging|7|null|10123: Notification(channel=CHANNEL_ID_SMS_MMS flags=0x10))
+      uid=10123 userId=0
+      flags=0x10
+      key=0|com.samsung.android.messaging|7|null|10123
+      notification=
+        when=1764455000000
+        extras={
+          android.title=SpannableString (Bank)
+          android.text=SpannableString (Your verification code is 482913)
+        }
+
+  Snoozed notifications:
+    NotificationRecord(0x0dd4e5f6: pkg=com.spotify.music user=UserHandle{0} id=1 key=0|com.spotify.music|1|null|10300: Notification(flags=0x0))
+      flags=0x0
+      key=0|com.spotify.music|1|null|10300
+        extras={
+          android.title=String (Snoozed thing)
+        }
