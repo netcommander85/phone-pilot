@@ -127,9 +127,9 @@ def test_mcp_server_drives_the_device():
     from phone_pilot.mcp_lite import make_http_server, run_http_in_background
     from phone_pilot.server import build_server
 
-    httpd = make_http_server(
-        build_server(Controller(settings=Settings(max_image_bytes=80000))), "127.0.0.1", 0, "/t0ken/mcp"
-    )
+    ctl = Controller(settings=Settings(max_image_bytes=80000))
+    ctl.phone.shell("am force-stop com.android.settings")  # earlier tests left it scrolled/searching
+    httpd = make_http_server(build_server(ctl), "127.0.0.1", 0, "/t0ken/mcp")
     run_http_in_background(httpd)
 
     async def go():
