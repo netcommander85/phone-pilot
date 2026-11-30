@@ -71,7 +71,7 @@ def _banner(url: str) -> None:
 def cmd_start(args) -> int:
     from phone_pilot.controller import Controller
     from phone_pilot.mcp_lite import make_http_server, run_http_in_background
-    from phone_pilot.remote import Tunnel, load_token, save_url, verify
+    from phone_pilot.remote import Tunnel, explain, load_token, save_url, verify
     from phone_pilot.server import build_server
 
     os.environ.setdefault("PHONE_PILOT_MAX_IMAGE_BYTES", CONNECTOR_IMAGE_BUDGET)
@@ -121,12 +121,17 @@ def cmd_start(args) -> int:
                 _bad(str(exc))
                 return 1
             url = public + path
-            problem = verify(url, timeout=float(os.environ.get("PHONE_PILOT_VERIFY_TIMEOUT", 60)))
-            if problem:
-                _bad(f"the tunnel is up but didn't answer yet ({problem}); it may need a minute")
+            save_url(url, args.port)
+            if tunnel.wait_registered(float(os.environ.get("PHONE_PILOT_REGISTER_TIMEOUT", 90))):
+                _ok(f"tunnel connected to Cloudflare ({tunnel.protocol or 'ok'})")
             else:
-                _ok("checked the public URL end to end")
-            save_url(url)
+                _bad("cloudflared hasn't connected to Cloudflare yet; checking anyway")
+            # Give the brand-new name a moment to publish before this phone looks it up, so its DNS
+            # cache doesn't remember "no such address".
+            time.sleep(float(os.environ.get("PHONE_PILOT_VERIFY_DELAY", 5)))
+            print("  ...  checking the public URL the way Claude will call it", flush=True)
+            result = verify(url, timeout=float(os.environ.get("PHONE_PILOT_VERIFY_TIMEOUT", 90)))
+            (_ok if result.ok else _bad)("self-check: " + explain(result))
             if _termux("termux-clipboard-set", data=url):
                 _ok("copied the connector URL to the clipboard")
             _banner(url)
@@ -155,6 +160,30 @@ def _wait_forever(httpd) -> int:
     except KeyboardInterrupt:
         httpd.shutdown()
         return 0
+
+
+def cmd_check(args) -> int:
+    """Re-test a running `phone-pilot start`: the local server, then the public URL."""
+    from phone_pilot.remote import Check, _post, explain, saved_port, saved_url, verify
+
+    url = saved_url()
+    if not url:
+        print("No connector URL yet. Run: phone-pilot start", file=sys.stderr)
+        return 1
+    path = "/" + url.split("/", 3)[3]
+    port = saved_port()
+    print(f"Connector URL:\n{url}\n")
+    try:
+        _post(f"http://127.0.0.1:{port}{path}", timeout=10)
+        _ok(f"phone-pilot is running on this phone (port {port})")
+    except Exception:  # noqa: BLE001
+        _bad("phone-pilot isn't running. Start it with `phone-pilot start` (the URL will change).")
+        return 1
+    result: Check = verify(url, timeout=args.timeout)
+    (_ok if result.ok else _bad)("public URL " + explain(result))
+    if result.ok:
+        print("\nIf Claude still can't connect, make sure the connector's URL is exactly the one above.")
+    return 0 if result.ok else 1
 
 
 def cmd_url(args) -> int:
@@ -405,6 +434,10 @@ def main(argv: list[str] | None = None) -> None:
     start.set_defaults(func=cmd_start)
 
     sub.add_parser("url", help="print the last connector URL").set_defaults(func=cmd_url)
+
+    check = sub.add_parser("check", help="test the running server and its public URL (run in a 2nd Termux session)")
+    check.add_argument("--timeout", type=float, default=30, help="seconds to keep retrying the public URL")
+    check.set_defaults(func=cmd_check)
 
     pair = sub.add_parser("pair", help="pair with Wireless debugging (one time)")
     pair.add_argument("address", nargs="?", help="pairing PORT (on the phone) or IP:PORT; found automatically if omitted")

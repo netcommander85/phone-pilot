@@ -175,7 +175,8 @@ phone-pilot switches to it only while typing such text, then switches back to Sa
 | `phone-pilot pair` can't find the dialog | Keep "Pair device with pairing code" open in split screen; type the port when asked |
 | "hasn't authorized Termux yet" | Run `phone-pilot pair` |
 | Termux shows `[Process completed (signal 9)]` | Termux was killed: redo step 3, or turn on Developer options › Disable child process restrictions |
-| Claude can't reach the connector | Is `phone-pilot start` still running? Did the URL change? Run `phone-pilot url` and compare it with the connector |
+| Claude can't reach the connector | Open a second Termux session (swipe in from the left edge › New session) and run `phone-pilot check`. It tests the server and the public URL and says what's wrong. Also compare `phone-pilot url` with the connector's URL |
+| "self-check: failed … HTTP 530" at start | The tunnel was still connecting to Cloudflare (common on mobile data); run `phone-pilot check` a minute later |
 | Black screenshots | The screen is off (ask Claude to unlock it) or the app blocks capture |
 | Installed from a private repo | `pkg install gh && gh auth login && gh repo clone netcommander85/phone-pilot && pip install --no-deps ./phone-pilot` |
 

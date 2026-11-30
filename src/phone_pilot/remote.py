@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
+import ssl
 import subprocess
 import threading
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 from phone_pilot.adb import PhoneError
@@ -38,12 +42,22 @@ def load_token(rotate: bool = False) -> str:
     return token
 
 
-def save_url(url: str) -> Path:
+def save_url(url: str, port: int | None = None) -> Path:
     path = config_dir() / "connector-url.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(url + "\n")
     os.chmod(path, 0o600)
+    if port:
+        (config_dir() / "port").write_text(f"{port}\n")
     return path
+
+
+def saved_port(default: int = 8765) -> int:
+    path = config_dir() / "port"
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return default
 
 
 def saved_url() -> str | None:
@@ -62,13 +76,15 @@ class Tunnel:
         self.proc: subprocess.Popen | None = None
         self.url: str | None = None
         self.log: deque[str] = deque(maxlen=40)
+        self.protocol: str | None = None
         self._found = threading.Event()
+        self._registered = threading.Event()
 
     def start(self, timeout: float = 90) -> str:
         exe = shutil.which("cloudflared")
         if not exe:
             raise PhoneError("cloudflared isn't installed. In Termux run: pkg install cloudflared")
-        self.url, self._found = None, threading.Event()
+        self.url, self._found, self._registered = None, threading.Event(), threading.Event()
         self.proc = subprocess.Popen(
             [exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.port}"],
             stdin=subprocess.DEVNULL,
@@ -97,6 +113,21 @@ class Tunnel:
                 if m and "api.trycloudflare.com" not in m.group(0):
                     self.url = m.group(0)
                     self._found.set()
+            # cloudflared prints the address before Cloudflare can actually route to it.
+            if "Registered tunnel connection" in line:
+                proto = re.search(r"protocol=(\w+)", line)
+                self.protocol = proto.group(1) if proto else self.protocol
+                self._registered.set()
+
+    def wait_registered(self, timeout: float = 90) -> bool:
+        """True once Cloudflare has a live connection to this tunnel."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._registered.wait(0.5):
+                return True
+            if not self.alive():
+                return False
+        return False
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -110,38 +141,153 @@ class Tunnel:
                 self.proc.kill()
 
 
-def verify(url: str, timeout: float = 60) -> str | None:
-    """Call `initialize` through the public URL, as Claude will. Returns None if it works."""
-    body = json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "phone-pilot-selftest", "version": "1"},
-            },
-        }
-    ).encode()
-    deadline = time.monotonic() + timeout
-    error = "no response"
-    while time.monotonic() < deadline:
+@dataclass
+class Check:
+    ok: bool
+    kind: str  # ok, dns, edge, path, tls, timeout, refused, other
+    detail: str = ""
+    via_public_dns: bool = False  # this phone's DNS couldn't find the name; public DNS could
+
+
+_INITIALIZE = json.dumps(
+    {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "phone-pilot-selftest", "version": "1"},
+        },
+    }
+).encode()
+
+
+class _HttpStatus(Exception):
+    def __init__(self, status: int):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
+def _post(url: str, ip: str | None = None, timeout: float = 15) -> dict:
+    """POST `initialize` to url. With `ip`, connect there but keep the name for TLS and Host,
+    so a stale "doesn't exist" answer in this phone's DNS cache can't get in the way."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if parts.scheme == "https":
+        context = ssl.create_default_context()
+        port = parts.port or 443
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+        if ip:
+            def connect() -> None:
+                raw = socket.create_connection((ip, port), timeout)
+                conn.sock = context.wrap_socket(raw, server_hostname=host)
+            conn.connect = connect  # type: ignore[method-assign]
+    else:
+        port = parts.port or 80
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        if ip:
+            def connect() -> None:
+                conn.sock = socket.create_connection((ip, port), timeout)
+            conn.connect = connect  # type: ignore[method-assign]
+    try:
+        conn.request("POST", parts.path or "/", _INITIALIZE,
+                     {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+        response = conn.getresponse()
+        data = response.read()
+        if response.status != 200:
+            raise _HttpStatus(response.status)
+        return json.loads(data)
+    finally:
+        conn.close()
+
+
+def public_dns_lookup(host: str) -> list[str]:
+    """IPv4 addresses for host from public DNS-over-HTTPS (Cloudflare, then Google)."""
+    if os.environ.get("PHONE_PILOT_NO_DOH"):
+        return []
+    for endpoint in ("https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"):
         request = urllib.request.Request(
-            url,
-            data=body,
-            method="POST",
-            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            f"{endpoint}?name={urllib.parse.quote(host)}&type=A", headers={"Accept": "application/dns-json"}
         )
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
-                result = json.loads(response.read())
-            if result.get("result", {}).get("serverInfo", {}).get("name") == "phone-pilot":
-                return None
-            error = f"unexpected reply: {str(result)[:200]}"
-        except urllib.error.HTTPError as exc:
-            error = f"HTTP {exc.code}"
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            error = str(getattr(exc, "reason", exc))
-        time.sleep(3)  # a brand-new tunnel hostname can take a few seconds to resolve
-    return error
+            with urllib.request.urlopen(request, timeout=10) as response:
+                answers = json.loads(response.read()).get("Answer", [])
+        except (OSError, ValueError):
+            continue
+        ips = [a["data"] for a in answers if a.get("type") == 1]
+        if ips:
+            return ips
+    return []
+
+
+def _classify(exc: BaseException) -> Check:
+    text = str(exc)
+    if isinstance(exc, _HttpStatus):
+        if exc.status in (502, 503, 530):
+            return Check(False, "edge", f"HTTP {exc.status}: Cloudflare can't reach this phone's tunnel yet")
+        if exc.status == 404:
+            return Check(False, "path", "HTTP 404: the secret part of the URL doesn't match this server")
+        return Check(False, "other", text)
+    if isinstance(exc, socket.gaierror):
+        return Check(False, "dns", f"this phone can't look up the address ({exc.strerror or text})")
+    if isinstance(exc, ssl.SSLError):
+        return Check(False, "tls", f"HTTPS certificate problem ({text})")
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return Check(False, "timeout", "no answer within 15 seconds")
+    if isinstance(exc, ConnectionRefusedError):
+        return Check(False, "refused", "connection refused")
+    return Check(False, "other", f"{type(exc).__name__}: {text}")
+
+
+def _check_once(url: str) -> Check:
+    try:
+        reply = _post(url)
+    except Exception as exc:  # noqa: BLE001 - every failure gets classified
+        result = _classify(exc)
+        if result.kind != "dns":
+            return result
+        ips = public_dns_lookup(urllib.parse.urlsplit(url).hostname or "")
+        if not ips:
+            return Check(False, "dns", result.detail + "; public DNS doesn't have it yet either")
+        try:
+            reply = _post(url, ip=ips[0])
+        except Exception as exc2:  # noqa: BLE001
+            retry = _classify(exc2)
+            retry.via_public_dns = True
+            return retry
+        if reply.get("result", {}).get("serverInfo", {}).get("name") == "phone-pilot":
+            return Check(True, "ok", via_public_dns=True)
+        return Check(False, "other", f"unexpected reply: {str(reply)[:200]}", via_public_dns=True)
+    if reply.get("result", {}).get("serverInfo", {}).get("name") == "phone-pilot":
+        return Check(True, "ok")
+    return Check(False, "other", f"unexpected reply: {str(reply)[:200]}")
+
+
+def verify(url: str, timeout: float = 90) -> Check:
+    """Call `initialize` through the URL, as Claude will, retrying until it works or time runs out."""
+    deadline = time.monotonic() + timeout
+    while True:
+        result = _check_once(url)
+        if result.ok or result.kind in ("path", "tls") or time.monotonic() >= deadline:
+            return result
+        time.sleep(3)
+
+
+def explain(result: Check) -> str:
+    """One line for a person: what the check found and what to do."""
+    if result.ok and result.via_public_dns:
+        return ("works end to end. (This phone's own DNS hasn't caught up with the new address yet; "
+                "that doesn't affect Claude, which looks it up separately.)")
+    if result.ok:
+        return "works end to end."
+    advice = {
+        "edge": "The tunnel hasn't finished connecting to Cloudflare (common on mobile data). Wait a "
+                "minute, then run `phone-pilot check` in a new Termux session.",
+        "dns": "The new address isn't in DNS yet. Wait a minute, then run `phone-pilot check`.",
+        "path": "The connector URL is out of date: copy the one `phone-pilot url` prints.",
+        "tls": "HTTPS certificates can't be verified on this phone. Run: pkg install ca-certificates",
+        "timeout": "Requests time out. Check the phone's internet connection.",
+        "refused": "Nothing is listening. Is `phone-pilot start` running?",
+    }.get(result.kind, "")
+    return f"failed: {result.detail}. {advice}".strip()
