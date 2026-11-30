@@ -13,6 +13,24 @@ fi
 
 say() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 
+# Old Google Play builds of Termux point at package servers that shut down in 2021
+# (bintray, "termux-packages-24"), so nothing current can be installed with them.
+if grep -rqs -e 'bintray' -e 'termux-packages-24' "$PREFIX/etc/apt/sources.list" "$PREFIX/etc/apt/sources.list.d"; then
+  cat >&2 <<'OLD'
+
+This Termux is an old, discontinued build (its package servers shut down in 2021), so it
+can't install anything current. Replace it:
+
+  1. Uninstall Termux (and any Termux:API / Termux:Boot add-ons) from Settings > Apps.
+  2. Install the current build from GitHub: open
+       https://github.com/termux/termux-app/releases/latest
+     and download the file ending in  arm64-v8a.apk  (scroll to "Assets"), then open it.
+  3. Open the new Termux, wait for "Installing bootstrap packages" to finish, and run
+     this installer again.
+OLD
+  exit 1
+fi
+
 say "Updating Termux packages (the first time can take a few minutes)"
 export DEBIAN_FRONTEND=noninteractive
 pkg update -y
