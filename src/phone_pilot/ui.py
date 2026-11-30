@@ -100,16 +100,31 @@ def _short_id(rid: str) -> str:
     return rid.split(":id/", 1)[-1] if rid else ""
 
 
+def _is_control(attrs: dict[str, str]) -> bool:
+    cls = attrs.get("class", "")
+    return (
+        _bool(attrs, "clickable")
+        or _bool(attrs, "long-clickable")
+        or _bool(attrs, "scrollable")
+        or _bool(attrs, "checkable")
+        or "EditText" in cls
+        or "AutoCompleteTextView" in cls
+    )
+
+
 def _descendant_text(node: ET.Element, exclude: set[str]) -> str:
+    """Text inside a control that belongs to it, not to controls nested inside it. A list
+    container would otherwise wear every row's text as its own label."""
     seen: list[str] = []
-    for child in node.iter():
-        if child is node:
-            continue
-        if _bool(child.attrib, "scrollable"):
-            continue
+    stack = list(node)[::-1]
+    while stack:
+        child = stack.pop()
+        if _is_control(child.attrib):
+            continue  # a nested control is listed separately and keeps its text to itself
         for value in (_clean(child.attrib.get("text")), _clean(child.attrib.get("content-desc"))):
             if value and value not in exclude and value not in seen:
                 seen.append(value)
+        stack.extend(list(child)[::-1])
     joined = " · ".join(seen)
     return joined if len(joined) <= 100 else joined[:99] + "…"
 
@@ -131,13 +146,7 @@ def parse_ui(xml_text: str, screen: tuple[int, int] | None = None) -> list[Eleme
             text = _clean(attrs.get("text"))
             desc = _clean(attrs.get("content-desc"))
             editable = "EditText" in cls or "AutoCompleteTextView" in cls
-            is_control = (
-                _bool(attrs, "clickable")
-                or _bool(attrs, "long-clickable")
-                or _bool(attrs, "scrollable")
-                or _bool(attrs, "checkable")
-                or editable
-            )
+            is_control = _is_control(attrs)
             if box and is_control:
                 element = Element(
                     index=len(out) + 1,

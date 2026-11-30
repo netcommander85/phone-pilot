@@ -151,3 +151,37 @@ def test_adb_errors_vs_android_errors():
     # An Android tool complaining is the caller's business, not a connection failure.
     assert not _ADB_LEVEL_ERROR.search("Error: Unknown command: keycombination")
     assert not _ADB_LEVEL_ERROR.search("Error: Activity class {com.x/.Main} does not exist.")
+
+
+def test_list_containers_dont_lend_their_rows_text():
+    """Seen on One UI 9's Clock: a long-clickable alarm list gathered every card's text, and an
+    unlabeled row inside it wore that as 'in: Work, 2, ...'."""
+    def node(cls, bounds, children="", **attrs):
+        extra = " ".join(f'{k.replace("_", "-")}="{v}"' for k, v in attrs.items())
+        return f'<node class="{cls}" bounds="{bounds}" package="p" {extra}>{children}</node>'
+
+    card = lambda top, text: node(  # noqa: E731
+        "android.widget.FrameLayout", f"[0,{top}][1080,{top + 200}]",
+        node("android.widget.TextView", f"[40,{top + 50}][600,{top + 150}]", text=text),
+        clickable="true",
+    )
+    switch_row = node(
+        "android.widget.LinearLayout", "[0,800][1080,1000]",
+        node("android.widget.TextView", "[40,850][600,950]", text="Vibrate")
+        + node("android.widget.Switch", "[900,850][1040,950]", checkable="true", checked="true"),
+        clickable="true",
+    )
+    spacer = node("android.widget.LinearLayout", "[0,1100][1080,1300]", clickable="true")
+    grid = node("android.widget.GridView", "[0,0][1080,1400]",
+                card(0, "8:30 AM") + card(300, "Work") + switch_row + spacer, long_clickable="true")
+    xml = f'<?xml version="1.0"?><hierarchy rotation="0">{grid}</hierarchy>'
+    elements = parse_ui(xml, screen=(1080, 2340))
+    by_cls = {}
+    for e in elements:
+        by_cls.setdefault(e.cls, []).append(e)
+    assert by_cls["GridView"][0].detail == ""  # not "8:30 AM · Work · Vibrate"
+    rows = by_cls["LinearLayout"]
+    assert rows[0].detail == "Vibrate"
+    assert by_cls["Switch"][0].detail == "in: Vibrate"  # still labeled by its own row
+    assert rows[1].detail == ""  # the spacer borrows nothing
+    assert [e.detail for e in by_cls["FrameLayout"]] == ["8:30 AM", "Work"]
