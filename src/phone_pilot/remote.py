@@ -22,6 +22,18 @@ from pathlib import Path
 from phone_pilot.adb import PhoneError
 
 TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+# Cloudflare's free quick-tunnel service turns requests away when it's busy or an address has
+# asked too often ("quick tunnel provisioning failed with status 429").
+BUSY = re.compile(r"status 429|Too Many Requests|Tunnelstore request failed|provisioning failed|status 5\d\d", re.I)
+
+
+def _retry_delays() -> list[float]:
+    raw = os.environ.get("PHONE_PILOT_TUNNEL_RETRY_DELAYS", "20,45,90,180,300")
+    return [float(x) for x in raw.split(",") if x.strip()]
+
+
+class _Busy(Exception):
+    pass
 
 
 def config_dir() -> Path:
@@ -80,7 +92,24 @@ class Tunnel:
         self._found = threading.Event()
         self._registered = threading.Event()
 
-    def start(self, timeout: float = 90) -> str:
+    def start(self, timeout: float = 90, on_wait=None) -> str:
+        """Open the tunnel, waiting and retrying while Cloudflare's free service is busy."""
+        delays = _retry_delays()
+        for attempt in range(len(delays) + 1):
+            try:
+                return self._start_once(timeout)
+            except _Busy as exc:
+                if attempt == len(delays):
+                    raise PhoneError(
+                        "Cloudflare's free tunnel service kept refusing new tunnels (it rate-limits "
+                        f"them). Try again in a while.\n{exc}"
+                    ) from None
+                if on_wait:
+                    on_wait(delays[attempt], str(exc))
+                time.sleep(delays[attempt])
+        raise AssertionError("unreachable")
+
+    def _start_once(self, timeout: float) -> str:
         exe = shutil.which("cloudflared")
         if not exe:
             raise PhoneError("cloudflared isn't installed. In Termux run: pkg install cloudflared")
@@ -101,6 +130,9 @@ class Tunnel:
             if self.proc.poll() is not None:
                 break
         self.stop()
+        busy = [line for line in self.log if BUSY.search(line)]
+        if busy:
+            raise _Busy(busy[-1].strip())
         tail = "\n".join(list(self.log)[-8:])
         raise PhoneError(f"The Cloudflare tunnel didn't start. Is the phone online?\n{tail}")
 

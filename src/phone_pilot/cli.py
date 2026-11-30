@@ -115,8 +115,11 @@ def cmd_start(args) -> int:
     try:
         while True:
             print("  ...  opening a Cloudflare tunnel (takes a few seconds)", flush=True)
+            def waiting(seconds: float, reason: str) -> None:
+                _bad(f"Cloudflare is busy ({reason.split('] ')[-1][:80]}); retrying in {seconds:g}s")
+
             try:
-                public = tunnel.start()
+                public = tunnel.start(on_wait=waiting)
             except PhoneError as exc:
                 _bad(str(exc))
                 return 1

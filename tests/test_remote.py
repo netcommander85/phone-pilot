@@ -146,3 +146,41 @@ def test_https_bypass_checks_the_certificate_for_the_real_name(server, tmp_path,
         assert wrong.kind == "tls"
     finally:
         httpd.shutdown()
+
+
+def test_tunnel_retries_while_cloudflare_is_busy(tmp_path, monkeypatch):
+    """`quick tunnel provisioning failed with status 429` twice, then a tunnel."""
+    count = tmp_path / "attempts"
+    count.write_text("0")
+    stub = tmp_path / "cloudflared"
+    stub.write_text(
+        "#!/bin/sh\n"
+        f"n=$(cat {count}); n=$((n+1)); echo $n > {count}\n"
+        "if [ $n -le 2 ]; then\n"
+        "  echo 'INF Requesting new quick Tunnel on trycloudflare.com...' >&2\n"
+        "  echo 'quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed' >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "echo 'INF |  https://calm-lake-42.trycloudflare.com  |' >&2\n"
+        "exec sleep 30\n"
+    )
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    monkeypatch.setenv("PHONE_PILOT_TUNNEL_RETRY_DELAYS", "0.1,0.1,0.1")
+    waits = []
+    tunnel = remote.Tunnel(8765)
+    try:
+        assert tunnel.start(timeout=10, on_wait=lambda s, r: waits.append(r)) == "https://calm-lake-42.trycloudflare.com"
+    finally:
+        tunnel.stop()
+    assert len(waits) == 2 and "429" in waits[0]
+
+
+def test_tunnel_gives_up_with_a_clear_message(tmp_path, monkeypatch):
+    stub = tmp_path / "cloudflared"
+    stub.write_text("#!/bin/sh\necho 'quick tunnel provisioning failed with status 429' >&2\nexit 1\n")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    monkeypatch.setenv("PHONE_PILOT_TUNNEL_RETRY_DELAYS", "0.05")
+    with pytest.raises(remote.PhoneError, match="rate-limits"):
+        remote.Tunnel(8765).start(timeout=5)
