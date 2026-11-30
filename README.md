@@ -1,206 +1,218 @@
 # phone-pilot
 
-Let Claude see and control your Android phone the way computer use controls a desktop.
+Let Claude see and control your Android phone, the way computer use controls a desktop.
 Claude takes screenshots, reads what's on screen, taps, swipes, types, opens apps and reads
-your notifications. Built and tuned for the **Samsung Galaxy S25+** (One UI 7/8); it works
-with any Android 11+ phone.
+your notifications. Built for the **Samsung Galaxy S25+** (One UI 7/8); it works on any
+Android 11+ phone.
 
-phone-pilot is an [MCP](https://modelcontextprotocol.io) server that runs on your computer and
-talks to the phone over **ADB** (USB or Wi-Fi). Nothing gets installed on the phone.
+**No computer needed.** phone-pilot runs on the phone itself, inside Termux. It controls the
+phone through Android's built-in Wireless debugging and reaches Claude as a custom connector:
 
 ```
-Claude (Desktop / Code)  ──MCP──▶  phone-pilot (your computer)  ──adb, USB or Wi-Fi──▶  Galaxy S25+
+Claude app / claude.ai ──HTTPS──▶ Cloudflare tunnel ──▶ phone-pilot (Termux) ──adb, Wireless debugging──▶ the same phone
 ```
+
+[![tests](https://github.com/netcommander85/phone-pilot/actions/workflows/tests.yml/badge.svg)](https://github.com/netcommander85/phone-pilot/actions/workflows/tests.yml)
+Every push is tested on a real Android 15 emulator in GitHub Actions. Open a run and download
+**emulator-screenshots** to see exactly what Claude sees.
 
 ## What Claude can do
 
 | Tool | What it does |
 |---|---|
 | `phone_screenshot` | See the screen. With `elements=true`, the tappable elements are numbered on the image |
-| `phone_ui_elements` | List the buttons, fields, switches and rows on screen, with their coordinates (from the accessibility tree) |
+| `phone_ui_elements` | List buttons, fields, switches and rows, with their coordinates (from Android's accessibility tree) |
 | `phone_tap` / `phone_tap_element` | Tap a point, or tap an element by its number or its visible text |
 | `phone_long_press`, `phone_swipe`, `phone_scroll` | Touch gestures. Scrolling stays clear of One UI's edge gestures |
 | `phone_type_text` | Type into a field, optionally clearing it first and pressing Enter afterwards |
-| `phone_press_key` | Back, home, recents, enter, volume, media keys, power… |
+| `phone_press_key` | Back, home, recents, enter, volume, media keys… |
 | `phone_open_app`, `phone_list_apps` | Open apps by name ("Messages", "Camera", "Spotify") or package |
-| `phone_open_url` | Open links and deep links (`https:`, `geo:`, `tel:` opens the dialer without calling) |
+| `phone_open_url` | Open links and deep links |
 | `phone_notifications` | Read notifications as text, or open and close the shade and quick settings |
-| `phone_unlock`, `phone_wait`, `phone_info` | Wake the phone, wait for loading, and get device status |
-| `phone_devices`, `phone_connect` | Choose between devices, and connect over Wi-Fi |
+| `phone_unlock`, `phone_wait`, `phone_info`, `phone_connect` | Wake the phone, wait for loading, get status, and reconnect |
 
-Each action returns a new screenshot once the screen settles, so Claude can see the result
-of every step without an extra round trip.
+## Setup on the phone (about 15 minutes, once)
 
-## Setup
+### 1. Install Termux
 
-### 1. Prepare the phone (once)
+Termux is a free Linux terminal app. Install the **GitHub build**; the Play Store version is
+limited.
 
-1. **Turn on Developer options:** Settings › About phone › Software information › tap
-   **Build number** 7 times.
-2. **Turn on USB debugging:** Settings › Developer options › **USB debugging**.
-3. **Turn off Auto Blocker** (Samsung). It silently blocks USB debugging commands:
-   Settings › Security and privacy › **Auto Blocker** › off.
-4. Optional: in Developer options, turn on **Disable adb authorization timeout** so you
-   don't have to re-approve the computer every 7 days.
+1. On the phone, open <https://github.com/termux/termux-app/releases/latest> and download the
+   file ending in **`arm64-v8a.apk`**.
+2. Open it and allow your browser to install apps when asked.
+   - If Samsung blocks the install, turn off **Settings › Security and privacy › Auto Blocker**.
+     It blocks sideloaded apps and debugging commands.
 
-### 2. Prepare the computer (once)
+### 2. Turn on Wireless debugging
 
-Install Android platform-tools (which provides `adb`) and [uv](https://docs.astral.sh/uv/):
+1. **Developer options:** Settings › About phone › Software information › tap **Build number**
+   7 times.
+2. Connect to **Wi-Fi**. Wireless debugging only works on Wi-Fi, not mobile data.
+3. Settings › Developer options › **Wireless debugging** › on. Tick *Always allow on this
+   network* if asked.
 
-| | |
-|---|---|
-| macOS | `brew install android-platform-tools uv` |
-| Windows | `winget install Google.PlatformTools astral-sh.uv` |
-| Linux | `sudo apt install adb` and `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
+### 3. Keep Termux alive in the background
 
-Then install phone-pilot from this folder:
+One UI aggressively stops background apps, so:
 
-```bash
-uv tool install /path/to/phone-pilot      # or: pipx install /path/to/phone-pilot
-```
+- Settings › Apps › Termux › Battery › **Unrestricted**.
+- Settings › Battery › Background usage limits › **Never auto sleeping apps** › add Termux.
 
-### 3. Connect and check
+### 4. Install phone-pilot
 
-Plug the phone in, unlock it, and tap **Allow** on the "Allow USB debugging?" prompt (tick
-*Always allow from this computer*). Then run:
+Open Termux and paste:
 
 ```bash
-phone-pilot doctor
+curl -fsSL https://raw.githubusercontent.com/netcommander85/phone-pilot/main/termux/install.sh | bash
 ```
 
-It checks adb, the connection, screenshots and access to on-screen elements, and tells you
-what to fix if a step fails.
+This installs Python, adb and cloudflared from Termux's own packages, then phone-pilot from
+this repo.
 
-### 4. Add it to Claude
+### 5. Pair Termux with Wireless debugging (once)
+
+Android closes the pairing code when you switch apps, so use **split screen**:
+
+1. Open Settings › Developer options › Wireless debugging. Open Recents, tap the Settings icon
+   at the top of its card › **Open in split screen view**, and pick Termux for the other half.
+2. In Settings, tap **Pair device with pairing code**.
+3. In Termux, run `phone-pilot pair` and type the 6-digit code. It finds the pairing port by
+   itself.
+
+### 6. Start it and connect Claude
+
+In Termux:
 
 ```bash
-phone-pilot config
+phone-pilot start
 ```
 
-This prints a ready-to-paste block with absolute paths. GUI apps like Claude Desktop don't
-see your shell's `PATH`, so the block spells out where phone-pilot and adb are.
+It connects to the phone, starts the server, opens a free Cloudflare tunnel, checks it end to
+end, and prints a **connector URL** like
+`https://some-words.trycloudflare.com/<secret>/mcp`.
 
-- **Claude Desktop:** Settings › Developer › Edit Config, merge the printed `"phone"` entry
-  into `mcpServers`, then quit and reopen Claude. The tools appear under the tools menu in
-  the chat box.
-- **Claude Code:** run the printed `claude mcp add …` command.
+1. In Termux, long-press the URL and copy it. You can also run `phone-pilot url` to print it
+   again.
+2. Open **claude.ai** in your browser (or the Claude app) › Settings › **Connectors** › **Add
+   custom connector**. Name it "Phone", paste the URL, and add it. Custom connectors work on
+   every plan; the Free plan allows one.
+3. In a chat, make sure the Phone connector is on (the tools/connectors menu in the chat box),
+   then ask:
 
-Then ask, for example:
-
-> Open Spotify on my phone and play my Discover Weekly.
+> Open Spotify and play my Discover Weekly.
 >
-> What notifications did I get in the last hour?
+> What notifications did I get this morning?
 >
-> Turn on Wi-Fi calling in my phone's settings.
->
-> Find the photo of the receipt I took this morning and tell me the total.
+> Turn on Wi-Fi calling in Settings.
 
-### Wireless (no cable)
+Termux shows each action Claude takes as it happens. Leave it running in the background.
 
-The phone and computer must be on the same Wi-Fi network.
+### Day to day
 
-1. Settings › Developer options › **Wireless debugging** › on, then tap **Pair device with
-   pairing code**.
-2. `phone-pilot pair 192.168.1.42:41235 123456` (the IP:port and code shown in that dialog).
-3. `phone-pilot connect 192.168.1.42:37199` (the IP:port at the top of the Wireless
-   debugging screen; it's a **different port** from the pairing one).
-
-Pairing is a one-time step. After a reboot or a Wi-Fi change, run `phone-pilot connect` with
-no address to rediscover the phone, or ask Claude to call `phone_connect`.
+- After a restart, or if Wireless debugging switched off, turn it back on, open Termux and run
+  `phone-pilot start`.
+- **The tunnel URL changes every time** `phone-pilot start` runs (free quick tunnels are
+  random), so edit or re-add the connector with the new URL. The secret part stays the same
+  unless you use `--new-token`.
+- If Claude says the phone isn't connected, Wireless debugging is probably off. Turn it on;
+  phone-pilot reconnects by itself.
 
 ## Safety and privacy
 
 Your phone holds your messages, money and accounts, so phone-pilot has these guardrails:
 
-- **Screenshots go to Claude.** Anything on screen while Claude works is sent to the model,
-  just as with computer use. Close what you don't want shared.
-- **Blocked apps.** Set `PHONE_PILOT_BLOCKED_APPS` to a comma-separated list of packages
-  (e.g. your banking apps). phone-pilot won't screenshot, read, tap or type inside them, and
-  hides their notifications. Home, back and recents still work, so Claude can leave them.
-- **No PINs or passwords.** `phone_unlock` only dismisses a swipe lock. Claude is told never
-  to type passwords, PINs or 2FA codes, and to ask you before sending, posting, buying,
-  deleting or changing security settings.
-- **No raw shell by default.** The `phone_shell` tool only exists if you start the server
-  with `--allow-shell` or `PHONE_PILOT_ALLOW_SHELL=1`.
-- Apps that block screen capture (most banking and DRM video apps) produce black
-  screenshots. That is Android protecting you, not a bug.
-
-To use blocked apps, add an `env` block to the Claude Desktop entry:
-
-```json
-"env": {
-  "PHONE_PILOT_ADB": "/opt/homebrew/bin/adb",
-  "PHONE_PILOT_BLOCKED_APPS": "com.chase.sig.android,com.venmo,com.samsung.android.spay"
-}
-```
-
-`phone_list_apps` (or `adb shell pm list packages`) shows package names.
+- **The connector URL is the key.** Anyone with it can control your phone while
+  `phone-pilot start` is running. It contains a 256-bit secret; every request without it gets
+  a 404. Don't share it. Run `phone-pilot start --new-token` to revoke old URLs.
+- **Screenshots go to Claude.** Anything on screen while Claude works is sent to the model.
+- **Blocked apps.** List packages Claude must not see or touch (banking, password managers).
+  phone-pilot won't screenshot, read, tap or type in them, and hides their notifications:
+  ```bash
+  mkdir -p ~/.config/phone-pilot
+  echo 'PHONE_PILOT_BLOCKED_APPS=com.chase.sig.android,com.samsung.android.spay' >> ~/.config/phone-pilot/settings.env
+  ```
+  `phone-pilot start --blocked-apps …` works too. Ask Claude to "list apps" to find package names.
+- **No PINs or passwords.** Claude is told never to type passwords, PINs or 2FA codes, to
+  leave secure lock screens to you, and to ask before sending, posting, buying, deleting or
+  changing security settings.
+- **No raw shell.** The `phone_shell` tool only exists with `PHONE_PILOT_ALLOW_SHELL=1`.
+- `phone-pilot start` turns off Android's "phantom process" limit
+  (`settings_enable_monitor_phantom_procs`), which otherwise kills Termux's background server.
+  Use `--no-keep-alive` to skip that.
+- Banking and DRM video apps block screen capture, so Claude sees black there.
 
 ## Settings
 
-All settings are environment variables in the MCP config's `env` block.
+Put these in `~/.config/phone-pilot/settings.env` (one `KEY=value` per line) or the environment.
 
 | Variable | Default | |
 |---|---|---|
-| `PHONE_PILOT_ADB` | auto-detected | Full path to `adb` |
-| `ANDROID_SERIAL` | the only connected device | Which device to control |
 | `PHONE_PILOT_BLOCKED_APPS` | none | Packages Claude may not see or touch |
-| `PHONE_PILOT_ALLOW_SHELL` | off | Add the raw `phone_shell` tool |
-| `PHONE_PILOT_MAX_EDGE` | `1568` | Longest side of screenshots in pixels (smaller uses fewer tokens) |
-| `PHONE_PILOT_IMAGE_FORMAT` | `jpeg` | `jpeg` or `png` |
-| `PHONE_PILOT_JPEG_QUALITY` | `80` | 30–95 |
+| `PHONE_PILOT_MAX_IMAGE_BYTES` | `80000` for the connector | Screenshot size budget (claude.ai caps tool results at ~150k characters) |
+| `PHONE_PILOT_MAX_EDGE` | `1568` | Longest side of screenshots, in pixels |
 | `PHONE_PILOT_SETTLE` | `0.8` | Seconds to wait after an action before the follow-up screenshot |
 | `PHONE_PILOT_NO_AUTO_SCREENSHOT` | off | Don't return a screenshot after each action by default |
+| `PHONE_PILOT_ALLOW_SHELL` | off | Add the raw `phone_shell` tool |
 
 ## Typing emoji and other languages
 
-Android's built-in `input text` command only handles plain ASCII. For emoji, accents,
-non-Latin scripts and similar text, install the free
-[ADBKeyBoard](https://github.com/senzhk/ADBKeyBoard) once:
+Android's built-in typing command only handles plain ASCII. For emoji, accents and non-Latin
+scripts, install [ADBKeyBoard](https://github.com/senzhk/ADBKeyBoard/releases) from its GitHub
+releases on the phone, then run this in Termux:
 
 ```bash
-adb install ADBKeyboard.apk        # from the project's GitHub releases
 adb shell ime enable com.android.adbkeyboard/.AdbIME
 ```
 
-You don't need to make it your keyboard. phone-pilot switches to it only while typing such
-text, then switches back to Samsung Keyboard.
+phone-pilot switches to it only while typing such text, then switches back to Samsung Keyboard.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `unauthorized` | Unlock the phone and accept the USB debugging prompt. If no prompt appears: Developer options › Revoke USB debugging authorizations, then replug |
-| No device found over USB | Turn Auto Blocker off; try another cable or port (charge-only cables don't carry data); set USB mode to File transfer in the notification shade |
+| "Can't reach this phone's Wireless debugging" | Wi-Fi on, Wireless debugging on, then `phone-pilot connect` |
+| `phone-pilot pair` can't find the dialog | Keep "Pair device with pairing code" open in split screen; type the port when asked |
+| "hasn't authorized Termux yet" | Run `phone-pilot pair` |
+| Termux shows `[Process completed (signal 9)]` | Termux was killed: redo step 3, or turn on Developer options › Disable child process restrictions |
+| Claude can't reach the connector | Is `phone-pilot start` still running? Did the URL change? Run `phone-pilot url` and compare it with the connector |
 | Black screenshots | The screen is off (ask Claude to unlock it) or the app blocks capture |
-| "Couldn't read the on-screen elements" | The screen was animating; Claude retries, and screenshots plus coordinates still work |
-| Tools missing in Claude Desktop | Run `phone-pilot config` again and use the absolute paths it prints; check Settings › Developer for server errors |
-| Wireless connection dropped | Wireless debugging turns off when Wi-Fi changes; turn it on again and run `phone-pilot connect` |
+| Installed from a private repo | `pkg install gh && gh auth login && gh repo clone netcommander85/phone-pilot && pip install --no-deps ./phone-pilot` |
+
+## Using a computer instead
+
+phone-pilot also runs on a Mac, Windows or Linux computer with the phone on USB. Install
+[platform-tools](https://developer.android.com/tools/releases/platform-tools) and
+[uv](https://docs.astral.sh/uv/), run `uv tool install git+https://github.com/netcommander85/phone-pilot`,
+check with `phone-pilot doctor`, then `phone-pilot config` prints the Claude Desktop / Claude
+Code setup (a local stdio server, no tunnel).
 
 ## How it works
 
-- **Seeing:** `adb exec-out screencap -p` captures the screen. The image is downscaled to fit
-  Claude's vision sweet spot (≤1568 px and about 1.15 MP; 724×1568 on an S25+). Claude works
-  in those screenshot pixels and phone-pilot converts them to device pixels.
-- **Reading:** `uiautomator dump` exports the accessibility tree, which is condensed into a
-  numbered list of controls. Text inside a list row is folded into the row, and unlabeled
-  switches borrow their row's label. Tapping by element hits the exact centre of the control.
-- **Acting:** `input tap/swipe/keyevent/text` sends input. Text is escaped for the device
-  shell and for `input`'s own `%s` encoding, and newlines become Enter presses.
-- **Apps:** launcher activities come from the package manager, and an alias table maps One UI
-  names ("Messages", "My Files", "Samsung Notes"…) to their packages.
+- **Seeing:** `adb exec-out screencap -p` captures the screen. The image is downscaled
+  (724×1568 on an S25+) and compressed to fit the connector's limit. Claude works in
+  screenshot pixels and phone-pilot converts them to device pixels.
+- **Reading:** `uiautomator dump` exports the accessibility tree, condensed into a numbered
+  list of controls. Text inside a list row is folded into the row, and unlabeled switches
+  borrow their row's label.
+- **Acting:** `input tap/swipe/keyevent/text` sends input, with text escaped for the shell and
+  for `input`'s `%s` encoding.
+- **Connecting:** Termux's adb talks to the phone's own Wireless debugging on 127.0.0.1. The
+  port comes from mDNS or a quick localhost scan, and phone-pilot reconnects by itself when
+  the port changes.
+- **Serving:** a small dependency-free MCP server (JSON-RPC over Streamable HTTP or stdio),
+  checked in the tests against the official MCP SDK client. It installs in seconds on a phone.
 
-Code layout: `adb.py` (device I/O), `parsing.py` and `ui.py` (pure parsers), `imaging.py`
-(scaling and annotation), `controller.py` (actions and guardrails), `server.py` (MCP tools),
-`cli.py`.
+Code: `adb.py` (device I/O and local connection), `parsing.py` and `ui.py` (pure parsers),
+`imaging.py`, `controller.py` (actions and guardrails), `server.py` (tool definitions),
+`mcp_lite.py` (protocol), `remote.py` (token and tunnel), `cli.py`.
 
 ## Development
 
 ```bash
-uv venv && uv pip install -e ".[dev]"
-.venv/bin/pytest
+pip install -e ".[dev]" && pytest
 ```
 
-The tests use `tests/fake_adb.py`, a stand-in `adb` that behaves like a Galaxy S25+ (screenshots,
-UI dumps, dumpsys, input, IME switching, the lock screen). The full stack, MCP stdio
-included, is tested without a phone.
+`tests/fake_adb.py` stands in for a Galaxy S25+, so the whole stack is tested without a phone.
+`tests/test_device.py` runs against a real device or emulator when
+`PHONE_PILOT_DEVICE_TESTS=1`.

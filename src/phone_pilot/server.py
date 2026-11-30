@@ -1,27 +1,19 @@
-"""The MCP server: exposes the phone to Claude as a set of tools."""
+"""The phone tools Claude gets, served over stdio (desktop apps) or HTTP (connector)."""
+
+from __future__ import annotations
 
 import base64
 import functools
-import inspect
-import logging
-from typing import Annotated, Literal
-
-from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ImageContent, TextContent, ToolAnnotations
-from pydantic import Field
+from typing import Callable
 
 from phone_pilot import __version__
 from phone_pilot.adb import PhoneError
 from phone_pilot.controller import KEYS, Controller, Result
-
-log = logging.getLogger("phone_pilot")
-
-Content = list[TextContent | ImageContent]
+from phone_pilot.mcp_lite import McpServer, Tool, ToolFailure
 
 INSTRUCTIONS = """\
 phone-pilot controls the user's Android phone (a Samsung Galaxy) over ADB, the way computer use \
-controls a desktop.
+controls a desktop. The user may be watching the phone while you work.
 
 How to work:
 - Start with phone_screenshot. All x/y coordinates are pixels in the most recent screenshot \
@@ -36,6 +28,9 @@ reveals content further down. Don't start swipes on the very edges of the screen
 edge is the home gesture, the top edge opens the notification shade, the sides are "back".
 - phone_type_text types into the focused field (tap the field first, or pass element=N); \
 submit=true presses Enter. phone_open_app takes names like "Messages", "Camera" or a package name.
+- The Claude app and Termux (which runs this server) live on the same phone: don't close, \
+force-stop or uninstall them, and don't turn off Wi-Fi or Developer options / Wireless \
+debugging, or you will lose control of the phone.
 
 Safety (this phone holds the user's messages, money and accounts):
 - Ask the user before anything hard to undo or that acts on their behalf toward other people: \
@@ -47,251 +42,235 @@ the user to do it.
 - A black screenshot means the screen is off (phone_unlock) or the app blocks screen capture.
 """
 
-X = Annotated[float, Field(description="X in screenshot pixels (0 = left edge)")]
-Y = Annotated[float, Field(description="Y in screenshot pixels (0 = top edge)")]
 
-
-def _content(result: Result) -> Content:
-    blocks: Content = [TextContent(type="text", text=result.text)]
+def _content(result: Result) -> list[dict]:
+    blocks = [{"type": "text", "text": result.text}]
     if result.image:
-        blocks.append(
-            ImageContent(type="image", data=base64.b64encode(result.image).decode(), mime_type=result.mime)
-        )
+        blocks.append({"type": "image", "data": base64.b64encode(result.image).decode(), "mimeType": result.mime})
     return blocks
 
 
-def build_server(controller: Controller | None = None) -> MCPServer:
-    ctl = controller or Controller()
-    server = MCPServer(name="phone-pilot", instructions=INSTRUCTIONS, version=__version__)
-    auto = ctl.settings.auto_screenshot
-    Shot = Annotated[
-        bool, Field(description="Return a screenshot after the action (once the screen settles).")
+def _num(description: str, **extra) -> dict:
+    return {"type": "number", "description": description, **extra}
+
+
+def _int(description: str, **extra) -> dict:
+    return {"type": "integer", "description": description, **extra}
+
+
+def _bool(description: str, default: bool) -> dict:
+    return {"type": "boolean", "description": description, "default": default}
+
+
+def _str(description: str, **extra) -> dict:
+    return {"type": "string", "description": description, **extra}
+
+
+X = _num("X in screenshot pixels (0 = left edge)", minimum=0)
+Y = _num("Y in screenshot pixels (0 = top edge)", minimum=0)
+
+
+def build_tools(ctl: Controller) -> list[Tool]:
+    shot = _bool("Return a screenshot after the action, once the screen settles.", ctl.settings.auto_screenshot)
+
+    def run(fn: Callable[..., Result]) -> Callable[..., list[dict]]:
+        @functools.wraps(fn)
+        def handler(**kwargs):
+            with ctl.lock:  # one phone: actions run strictly one after another
+                try:
+                    return _content(fn(**kwargs))
+                except PhoneError as exc:
+                    raise ToolFailure(str(exc)) from exc
+
+        return handler
+
+    def with_shot(fn):
+        """Default the `screenshot` argument to the configured auto-screenshot setting."""
+
+        def call(screenshot: bool | None = None, **kwargs):
+            return fn(screenshot=ctl.settings.auto_screenshot if screenshot is None else screenshot, **kwargs)
+
+        return run(call)
+
+    tools = [
+        Tool(
+            "phone_screenshot", "Take screenshot",
+            "See the phone's screen. Coordinates used by other tools are pixels in this image.",
+            run(lambda elements=False: ctl.screenshot(with_elements=elements)),
+            {"elements": _bool("Also number the tappable elements on the image and list them (slower).", False)},
+            read_only=True,
+        ),
+        Tool(
+            "phone_ui_elements", "List on-screen elements",
+            "List the buttons, fields, switches, list rows and text on screen, with their centre "
+            "coordinates and numbers you can pass to phone_tap_element / phone_type_text. Faster and "
+            "more precise than reading pixels. Numbers are valid until the next action.",
+            run(lambda query=None: ctl.ui_elements(query)),
+            {"query": _str("Only list elements whose text, description or id contains this.")},
+            read_only=True,
+        ),
+        Tool(
+            "phone_info", "Phone status",
+            "Model, Android/One UI version, screen size, battery, lock state, current app and keyboard.",
+            run(lambda: ctl.info()), read_only=True,
+        ),
+        Tool(
+            "phone_notifications", "Notifications",
+            "Read the current notifications as text, or open/close the notification shade.",
+            run(lambda action="read": ctl.notifications(action)),
+            {"action": _str("read = return notifications as text; open = pull down the shade; "
+                            "quick_settings = open quick settings; close = collapse the shade.",
+                            enum=["read", "open", "quick_settings", "close"], default="read")},
+        ),
+        Tool(
+            "phone_list_apps", "List apps",
+            "List installed apps that have a launcher icon (package names, with common names where known).",
+            run(lambda query=None: ctl.list_apps(query)),
+            {"query": _str("Filter by package or app name.")},
+            read_only=True,
+        ),
+        Tool(
+            "phone_wait", "Wait",
+            "Wait for something to load or an animation to finish, then take a screenshot.",
+            run(lambda seconds=1.0: ctl.wait(seconds)),
+            {"seconds": _num("How long to wait (max 30).", minimum=0, maximum=30, default=1)},
+            read_only=True,
+        ),
+        Tool(
+            "phone_tap", "Tap", "Tap a point on the screen.",
+            with_shot(lambda x, y, double=False, screenshot=None: ctl.tap(x, y, double=double, screenshot=screenshot)),
+            {"x": X, "y": Y, "double": _bool("Double-tap instead.", False), "screenshot": shot},
+            required=("x", "y"),
+        ),
+        Tool(
+            "phone_tap_element", "Tap element",
+            "Tap a button, row, field or other element by its number or by its text.",
+            with_shot(lambda index=None, text=None, occurrence=1, long_press=False, screenshot=None:
+                      ctl.tap_element(index, text, occurrence, long_press, screenshot)),
+            {
+                "index": _int("Element number from the latest phone_ui_elements / screenshot list.", minimum=1),
+                "text": _str("Visible text, description or id to find and tap (fresh lookup)."),
+                "occurrence": _int("Which match to tap if several match the text.", minimum=1, default=1),
+                "long_press": _bool("Long-press instead of tap.", False),
+                "screenshot": shot,
+            },
+        ),
+        Tool(
+            "phone_long_press", "Long press",
+            "Touch and hold a point (context menus, selecting text, moving icons).",
+            with_shot(lambda x, y, duration_ms=800, screenshot=None: ctl.long_press(x, y, duration_ms, screenshot)),
+            {"x": X, "y": Y, "duration_ms": _int("How long to hold, in ms.", minimum=300, maximum=5000, default=800),
+             "screenshot": shot},
+            required=("x", "y"),
+        ),
+        Tool(
+            "phone_swipe", "Swipe",
+            "Drag a finger from (x1, y1) to (x2, y2). From the bottom edge upward = go home; from the "
+            "top edge downward = notification shade; inward from a side edge = back.",
+            with_shot(lambda x1, y1, x2, y2, duration_ms=300, screenshot=None:
+                      ctl.swipe(x1, y1, x2, y2, duration_ms, screenshot)),
+            {"x1": X, "y1": Y, "x2": X, "y2": Y,
+             "duration_ms": _int("Swipe length in ms; longer is slower and more precise.", minimum=50, maximum=5000,
+                                 default=300),
+             "screenshot": shot},
+            required=("x1", "y1", "x2", "y2"),
+        ),
+        Tool(
+            "phone_scroll", "Scroll",
+            "Scroll a list, page or carousel. Swipes safely away from the edge gestures.",
+            with_shot(lambda direction, amount=0.5, x=None, y=None, screenshot=None:
+                      ctl.scroll(direction, amount, x, y, screenshot)),
+            {
+                "direction": _str("Which way the content should move into view: down = see what's below.",
+                                  enum=["up", "down", "left", "right"]),
+                "amount": _num("Fraction of the screen to scroll.", minimum=0.1, maximum=0.9, default=0.5),
+                "x": _num("Optional point inside the area to scroll (screenshot px).", minimum=0),
+                "y": _num("Optional point inside the area to scroll (screenshot px).", minimum=0),
+                "screenshot": shot,
+            },
+            required=("direction",),
+        ),
+        Tool(
+            "phone_type_text", "Type text",
+            "Type into the focused text field. Emoji and non-Latin text need the ADBKeyBoard app.",
+            with_shot(lambda text, element=None, clear=False, submit=False, screenshot=None:
+                      ctl.type_text(text, element, clear, submit, screenshot)),
+            {
+                "text": _str("Text to type. Newlines press Enter."),
+                "element": _int("Tap this element number first to focus it.", minimum=1),
+                "clear": _bool("Clear the field's current text first.", False),
+                "submit": _bool("Press Enter afterwards (search, send on some apps).", False),
+                "screenshot": shot,
+            },
+            required=("text",),
+        ),
+        Tool(
+            "phone_press_key", "Press key",
+            "Press a button: back, home, recents, enter, delete, volume, power, media keys...",
+            with_shot(lambda key, long_press=False, times=1, screenshot=None:
+                      ctl.press_key(key, long_press, times, screenshot)),
+            {
+                "key": _str("One of: " + ", ".join(KEYS) + "; or any KEYCODE_* name."),
+                "long_press": _bool("Hold the key.", False),
+                "times": _int("Press it this many times.", minimum=1, maximum=50, default=1),
+                "screenshot": shot,
+            },
+            required=("key",),
+        ),
+        Tool(
+            "phone_open_app", "Open app",
+            "Launch an app (or bring it to the front if it's already running).",
+            with_shot(lambda name, screenshot=None: ctl.open_app(name, screenshot)),
+            {"name": _str('App name ("Messages", "Camera", "Spotify") or package name.'), "screenshot": shot},
+            required=("name",),
+        ),
+        Tool(
+            "phone_open_url", "Open link",
+            "Open a URL or deep link in the app that handles it.",
+            with_shot(lambda url, screenshot=None: ctl.open_url(url, screenshot)),
+            {"url": _str("https://..., geo:..., tel:... (opens the dialer, doesn't call), mailto:..."),
+             "screenshot": shot},
+            required=("url",),
+        ),
+        Tool(
+            "phone_unlock", "Wake and unlock",
+            "Wake the screen and dismiss a swipe-only lock screen. A PIN/pattern/biometric lock must be "
+            "unlocked by the user.",
+            run(lambda: ctl.unlock()),
+        ),
+        Tool(
+            "phone_devices", "List or select devices",
+            "List phones connected to adb, optionally choosing which one to control.",
+            run(lambda select=None: ctl.devices(select)),
+            {"select": _str("Serial of the device to control from now on.")},
+        ),
+        Tool(
+            "phone_connect", "Reconnect",
+            "(Re)connect adb to the phone over Wireless debugging. With no arguments it finds the phone "
+            "automatically; use it if tools report that no phone is connected.",
+            run(lambda address=None, pairing_code=None, pairing_address=None:
+                ctl.connect(address, pairing_code, pairing_address)),
+            {
+                "address": _str("IP:PORT from Developer options > Wireless debugging. Omit to auto-discover."),
+                "pairing_code": _str("6-digit code from 'Pair device with pairing code' (first time only)."),
+                "pairing_address": _str("The IP:PORT shown in the pairing dialog (differs from address)."),
+            },
+        ),
     ]
-
-    def tool(title: str, read_only: bool = False, destructive: bool = False):
-        annotations = ToolAnnotations(
-            title=title, read_only_hint=read_only, destructive_hint=destructive, open_world_hint=False
-        )
-
-        def decorate(fn):
-            @functools.wraps(fn)
-            def wrapper(*args, **kwargs):
-                with ctl.lock:  # one phone: run actions strictly one after another
-                    try:
-                        return _content(fn(*args, **kwargs))
-                    except PhoneError as exc:
-                        raise ToolError(str(exc)) from exc
-                    except ToolError:
-                        raise
-                    except Exception as exc:  # surface the reason instead of a bare "error"
-                        log.exception("tool %s failed", fn.__name__)
-                        raise ToolError(f"{type(exc).__name__}: {exc}") from exc
-
-            wrapper.__signature__ = inspect.signature(fn).replace(return_annotation=Content)
-            server.tool(title=title, annotations=annotations, structured_output=False)(wrapper)
-            return fn
-
-        return decorate
-
-    # ------------------------------------------------------------- seeing
-    @tool("Take screenshot", read_only=True)
-    def phone_screenshot(
-        elements: Annotated[
-            bool,
-            Field(description="Also number the tappable elements on the image and list them (slower)."),
-        ] = False,
-    ) -> Result:
-        """See the phone's screen. Coordinates used by other tools are pixels in this image."""
-        return ctl.screenshot(with_elements=elements)
-
-    @tool("List on-screen elements", read_only=True)
-    def phone_ui_elements(
-        query: Annotated[
-            str | None, Field(description="Only list elements whose text, description or id contains this.")
-        ] = None,
-    ) -> Result:
-        """List the buttons, fields, switches, list rows and text on screen, with their centre
-        coordinates and numbers you can pass to phone_tap_element / phone_type_text. Faster and
-        more precise than reading pixels. Numbers are valid until the next action."""
-        return ctl.ui_elements(query)
-
-    @tool("Phone status", read_only=True)
-    def phone_info() -> Result:
-        """Model, Android/One UI version, screen size, battery, lock state, current app and keyboard."""
-        return ctl.info()
-
-    @tool("Read notifications", read_only=False)
-    def phone_notifications(
-        action: Annotated[
-            Literal["read", "open", "quick_settings", "close"],
-            Field(description="read = return notifications as text; open = pull down the shade; "
-                  "quick_settings = open quick settings; close = collapse the shade."),
-        ] = "read",
-    ) -> Result:
-        """Read the current notifications as text, or open/close the notification shade."""
-        return ctl.notifications(action)
-
-    @tool("List apps", read_only=True)
-    def phone_list_apps(
-        query: Annotated[str | None, Field(description="Filter by package or app name.")] = None,
-    ) -> Result:
-        """List installed apps that have a launcher icon (package names, with common names where known)."""
-        return ctl.list_apps(query)
-
-    @tool("Wait", read_only=True)
-    def phone_wait(
-        seconds: Annotated[float, Field(description="How long to wait (max 30).", ge=0, le=30)] = 1.0,
-    ) -> Result:
-        """Wait for something to load or an animation to finish, then take a screenshot."""
-        return ctl.wait(seconds)
-
-    # ------------------------------------------------------------- touching
-    @tool("Tap")
-    def phone_tap(
-        x: X, y: Y, double: Annotated[bool, Field(description="Double-tap instead.")] = False, screenshot: Shot = auto
-    ) -> Result:
-        """Tap a point on the screen."""
-        return ctl.tap(x, y, double=double, screenshot=screenshot)
-
-    @tool("Tap element")
-    def phone_tap_element(
-        index: Annotated[
-            int | None, Field(description="Element number from the latest phone_ui_elements/screenshot list.")
-        ] = None,
-        text: Annotated[
-            str | None, Field(description="Visible text, description or id to find and tap (fresh lookup).")
-        ] = None,
-        occurrence: Annotated[int, Field(description="Which match to tap if several match the text.", ge=1)] = 1,
-        long_press: Annotated[bool, Field(description="Long-press instead of tap.")] = False,
-        screenshot: Shot = auto,
-    ) -> Result:
-        """Tap a button, row, field or other element by its number or by its text."""
-        return ctl.tap_element(index, text, occurrence, long_press, screenshot)
-
-    @tool("Long press")
-    def phone_long_press(
-        x: X,
-        y: Y,
-        duration_ms: Annotated[int, Field(description="How long to hold, in ms.", ge=300, le=5000)] = 800,
-        screenshot: Shot = auto,
-    ) -> Result:
-        """Touch and hold a point (context menus, selecting text, moving icons)."""
-        return ctl.long_press(x, y, duration_ms, screenshot)
-
-    @tool("Swipe")
-    def phone_swipe(
-        x1: X,
-        y1: Y,
-        x2: X,
-        y2: Y,
-        duration_ms: Annotated[
-            int, Field(description="Swipe length in ms; longer is slower and more precise.", ge=50, le=5000)
-        ] = 300,
-        screenshot: Shot = auto,
-    ) -> Result:
-        """Drag a finger from (x1, y1) to (x2, y2). From the bottom edge upward = go home; from the
-        top edge downward = notification shade; inward from a side edge = back."""
-        return ctl.swipe(x1, y1, x2, y2, duration_ms, screenshot)
-
-    @tool("Scroll")
-    def phone_scroll(
-        direction: Annotated[
-            Literal["up", "down", "left", "right"],
-            Field(description="Which way the content should move into view: down = see what's below."),
-        ],
-        amount: Annotated[float, Field(description="Fraction of the screen to scroll.", ge=0.1, le=0.9)] = 0.5,
-        x: Annotated[float | None, Field(description="Optional point inside the area to scroll (screenshot px).")] = None,
-        y: Annotated[float | None, Field(description="Optional point inside the area to scroll (screenshot px).")] = None,
-        screenshot: Shot = auto,
-    ) -> Result:
-        """Scroll a list, page or carousel. Swipes safely away from the edge gestures."""
-        return ctl.scroll(direction, amount, x, y, screenshot)
-
-    # ------------------------------------------------------------- typing & keys
-    @tool("Type text")
-    def phone_type_text(
-        text: Annotated[str, Field(description="Text to type. Newlines press Enter.")],
-        element: Annotated[
-            int | None, Field(description="Tap this element number first to focus it.")
-        ] = None,
-        clear: Annotated[bool, Field(description="Clear the field's current text first.")] = False,
-        submit: Annotated[bool, Field(description="Press Enter afterwards (search, send on some apps).")] = False,
-        screenshot: Shot = auto,
-    ) -> Result:
-        """Type into the focused text field. Emoji and non-Latin text need the ADBKeyBoard app."""
-        return ctl.type_text(text, element, clear, submit, screenshot)
-
-    @tool("Press key")
-    def phone_press_key(
-        key: Annotated[str, Field(description="One of: " + ", ".join(KEYS) + "; or any KEYCODE_* name.")],
-        long_press: Annotated[bool, Field(description="Hold the key.")] = False,
-        times: Annotated[int, Field(description="Press it this many times.", ge=1, le=50)] = 1,
-        screenshot: Shot = auto,
-    ) -> Result:
-        """Press a button: back, home, recents, enter, delete, volume, power, media keys..."""
-        return ctl.press_key(key, long_press, times, screenshot)
-
-    # ------------------------------------------------------------- apps & links
-    @tool("Open app")
-    def phone_open_app(
-        name: Annotated[str, Field(description='App name ("Messages", "Camera", "Spotify") or package name.')],
-        screenshot: Shot = auto,
-    ) -> Result:
-        """Launch an app (or bring it to the front if it's already running)."""
-        return ctl.open_app(name, screenshot)
-
-    @tool("Open link")
-    def phone_open_url(
-        url: Annotated[
-            str, Field(description="https://..., geo:..., tel:... (opens the dialer, doesn't call), mailto:...")
-        ],
-        screenshot: Shot = auto,
-    ) -> Result:
-        """Open a URL or deep link in the app that handles it."""
-        return ctl.open_url(url, screenshot)
-
-    @tool("Wake and unlock")
-    def phone_unlock() -> Result:
-        """Wake the screen and dismiss a swipe-only lock screen. A PIN/pattern/biometric lock must be
-        unlocked by the user."""
-        return ctl.unlock()
-
-    # ------------------------------------------------------------- connection
-    @tool("List or select devices")
-    def phone_devices(
-        select: Annotated[str | None, Field(description="Serial of the device to control from now on.")] = None,
-    ) -> Result:
-        """List phones connected to adb, optionally choosing which one to control."""
-        return ctl.devices(select)
-
-    @tool("Connect over Wi-Fi")
-    def phone_connect(
-        address: Annotated[
-            str | None,
-            Field(description="IP:PORT from the top of Developer options > Wireless debugging. "
-                  "Omit to auto-discover."),
-        ] = None,
-        pairing_code: Annotated[
-            str | None, Field(description="6-digit code from 'Pair device with pairing code' (first time only).")
-        ] = None,
-        pairing_address: Annotated[
-            str | None, Field(description="The IP:PORT shown in the pairing dialog (differs from address).")
-        ] = None,
-    ) -> Result:
-        """Connect to the phone over Wi-Fi (wireless debugging), pairing first if needed."""
-        return ctl.connect(address, pairing_code, pairing_address)
-
     if ctl.settings.allow_shell:
+        tools.append(
+            Tool(
+                "phone_shell", "Run adb shell command",
+                "Run a raw `adb shell` command on the phone (enabled with PHONE_PILOT_ALLOW_SHELL=1).",
+                run(lambda command: ctl.shell(command)),
+                {"command": _str("Command to run in the phone's shell.")},
+                required=("command",),
+                destructive=True,
+            )
+        )
+    return tools
 
-        @tool("Run adb shell command", destructive=True)
-        def phone_shell(
-            command: Annotated[str, Field(description="Command to run in the phone's shell.")],
-        ) -> Result:
-            """Run a raw `adb shell` command on the phone (enabled with PHONE_PILOT_ALLOW_SHELL=1)."""
-            return ctl.shell(command)
 
-    return server
-
-
-def serve() -> None:
-    build_server().run("stdio")
+def build_server(controller: Controller | None = None, on_call=None) -> McpServer:
+    ctl = controller or Controller()
+    return McpServer("phone-pilot", __version__, INSTRUCTIONS, build_tools(ctl), on_call=on_call)

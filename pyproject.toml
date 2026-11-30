@@ -5,16 +5,16 @@ build-backend = "hatchling.build"
 [project]
 name = "phone-pilot"
 version = "0.1.0"
-description = "MCP server that lets Claude see and control an Android phone (built for the Galaxy S25+) over ADB."
+description = "Let Claude see and control an Android phone (built for the Galaxy S25+), running on the phone itself or on a computer."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "mcp>=2.3,<3",
     "pillow>=10.1",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+# The official MCP SDK is only used by the tests, to check this server against a real client.
+dev = ["pytest>=8", "mcp>=2.3,<3"]
 
 [project.scripts]
 phone-pilot = "phone_pilot.cli:main"

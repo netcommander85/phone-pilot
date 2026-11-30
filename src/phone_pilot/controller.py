@@ -95,6 +95,7 @@ class Settings:
     blocked_apps: frozenset[str] = field(default_factory=frozenset)
     allow_shell: bool = False
     auto_screenshot: bool = True
+    max_image_bytes: int = 0  # 0 = no limit; connectors cap whole tool results (~150k characters)
 
     @classmethod
     def from_env(cls, env=None) -> Settings:
@@ -110,6 +111,7 @@ class Settings:
             blocked_apps=frozenset(blocked),
             allow_shell=_env_flag(env, "PHONE_PILOT_ALLOW_SHELL"),
             auto_screenshot=not _env_flag(env, "PHONE_PILOT_NO_AUTO_SCREENSHOT"),
+            max_image_bytes=max(0, _env_int(env, "PHONE_PILOT_MAX_IMAGE_BYTES", 0)),
         )
 
 
@@ -132,8 +134,9 @@ class Controller:
         self._apps: tuple[float, list[str]] | None = None
 
     # ================================================================ helpers
-    def _new_frame(self, width: int, height: int) -> Frame:
-        self.frame = frame_for(width, height, self.settings.max_edge, self.settings.max_pixels)
+    def _new_frame(self, width: int, height: int, max_edge: int | None = None) -> Frame:
+        edge = max_edge or self.settings.max_edge
+        self.frame = frame_for(width, height, edge, self.settings.max_pixels)
         return self.frame
 
     def _ensure_frame(self) -> Frame:
@@ -201,11 +204,17 @@ class Controller:
                 return element
         raise PhoneError(f"There's no element [{index}]; the last list had 1-{len(self._elements)}.")
 
-    def _format_elements(self, elements: list[Element], limit: int = 200) -> str:
+    def _format_elements(self, elements: list[Element], limit: int = 200, max_chars: int = 30000) -> str:
         frame = self._ensure_frame()
-        lines = [format_element(e, frame.to_shot) for e in elements[:limit]]
-        if len(elements) > limit:
-            lines.append(f"... {len(elements) - limit} more not shown (use a query to filter)")
+        lines, size = [], 0
+        for e in elements[:limit]:
+            line = format_element(e, frame.to_shot)
+            if size + len(line) > max_chars:
+                break
+            lines.append(line)
+            size += len(line) + 1
+        if len(lines) < len(elements):
+            lines.append(f"... {len(elements) - len(lines)} more not shown (use a query to filter)")
         return "\n".join(lines)
 
     def _describe(self, element: Element) -> str:
@@ -224,20 +233,28 @@ class Controller:
                 "so the screenshot was withheld. Ask the user to take over, or press home/back."
             )
         png = self.phone.screencap()
-        frame = self._new_frame(*png_size(png))
-        boxes = None
+        width, height = png_size(png)
+        elements = self._load_elements() if with_elements else []
+        budget = self.settings.max_image_bytes
+        edge = self.settings.max_edge
+        while True:
+            frame = self._new_frame(width, height, edge)
+            boxes = None
+            if with_elements:
+                boxes = []
+                for e in elements:
+                    if e.actionable:
+                        left, top = frame.to_shot(e.bounds[0], e.bounds[1])
+                        right, bottom = frame.to_shot(e.bounds[2], e.bounds[3])
+                        boxes.append((e.index, (left, top, right, bottom)))
+            rendered = render(png, frame, self.settings.image_format, self.settings.jpeg_quality, boxes, budget)
+            # Over budget even at low quality (busy photo screens): shrink and try again.
+            if not budget or len(rendered.data) <= budget or edge <= 640:
+                break
+            edge = int(edge * 0.8)
         listing = ""
         if with_elements:
-            elements = self._load_elements()
-            frame = self.frame or frame
-            boxes = []
-            for e in elements:
-                if e.actionable:
-                    left, top = frame.to_shot(e.bounds[0], e.bounds[1])
-                    right, bottom = frame.to_shot(e.bounds[2], e.bounds[3])
-                    boxes.append((e.index, (left, top, right, bottom)))
             listing = "\nElements (numbered boxes on the image):\n" + self._format_elements(elements)
-        rendered = render(png, frame, self.settings.image_format, self.settings.jpeg_quality, boxes)
         text = (
             f"Screenshot is {frame.shot_w}x{frame.shot_h}; use these pixel coordinates for taps and "
             f"swipes. Foreground: {fg.describe()}."
@@ -336,11 +353,20 @@ class Controller:
         notes = []
         if pairing_code:
             target = pairing_address or address
+            if not target and self.phone.local:
+                ports = self.phone.pairing_ports()
+                target = f"127.0.0.1:{ports[0]}" if ports else None
             if not target:
                 raise PhoneError("Pairing needs the IP:PORT shown next to the pairing code.")
             notes.append(self.phone.pair(target, pairing_code))
             if pairing_address is None:
                 address = None  # the pairing port isn't the connection port
+        if not address and self.phone.local:
+            self.phone.select(None)
+            notes.append(self.phone.connect_local())
+            self.frame = None
+            self._changed()
+            return Result("\n".join(notes))
         if not address:
             services = [a for kind, a in self.phone.mdns_services() if kind.startswith("_adb-tls-connect")]
             if not services:

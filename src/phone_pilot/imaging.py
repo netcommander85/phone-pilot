@@ -63,10 +63,13 @@ def render(
     fmt: str = "jpeg",
     quality: int = 80,
     boxes: list[tuple[int, tuple[int, int, int, int]]] | None = None,
+    max_bytes: int = 0,
 ) -> Rendered:
     """Scale the raw screenshot to the frame and optionally draw numbered element boxes.
 
-    `boxes` holds (index, (left, top, right, bottom)) in screenshot pixels.
+    `boxes` holds (index, (left, top, right, bottom)) in screenshot pixels. With `max_bytes`, JPEG
+    quality is lowered until the image fits; the result can still be larger, and the caller then
+    retries with a smaller frame.
     """
     with Image.open(io.BytesIO(png)) as src:
         img = src.convert("RGB")
@@ -85,9 +88,17 @@ def render(
             x0, y0 = max(0, left), max(0, top - h if top - h >= 0 else top)
             draw.rectangle((x0, y0, x0 + w, y0 + h), fill=(255, 0, 170))
             draw.text((x0 + 3 - tl, y0 + 2 - tt), label, fill=(255, 255, 255), font=font)
-    out = io.BytesIO()
     if fmt == "png":
+        out = io.BytesIO()
         img.save(out, format="PNG", optimize=True)
-        return Rendered(out.getvalue(), "image/png", blank)
-    img.save(out, format="JPEG", quality=quality, optimize=True)
-    return Rendered(out.getvalue(), "image/jpeg", blank)
+        if not max_bytes or out.tell() <= max_bytes:
+            return Rendered(out.getvalue(), "image/png", blank)
+    # JPEG, stepping quality down until it fits the byte budget (if there is one).
+    data = b""
+    for q in [quality] + [q for q in (65, 55, 45, 35) if q < quality]:
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=q, optimize=True)
+        data = out.getvalue()
+        if not max_bytes or len(data) <= max_bytes:
+            break
+    return Rendered(data, "image/jpeg", blank)

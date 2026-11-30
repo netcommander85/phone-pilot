@@ -48,6 +48,8 @@ class FakePhone:
             "FAKE_ADB_STATE": str(self.state_path),
             "FAKE_ADB_LOG": str(self.log_path),
             "PHONE_PILOT_SETTLE": "0",
+            "PHONE_PILOT_LOCAL": "0",
+            "PHONE_PILOT_HOME": str(self.state_path.parent / "home"),
         }
 
     def read(self) -> dict:
@@ -84,7 +86,8 @@ def fake(tmp_path, monkeypatch):
     phone = FakePhone(tmp_path)
     for key, value in phone.env.items():
         monkeypatch.setenv(key, value)
-    for key in ("ANDROID_SERIAL", "PHONE_PILOT_BLOCKED_APPS", "PHONE_PILOT_ALLOW_SHELL"):
+    for key in ("ANDROID_SERIAL", "PHONE_PILOT_BLOCKED_APPS", "PHONE_PILOT_ALLOW_SHELL",
+                "PHONE_PILOT_MAX_IMAGE_BYTES", "PHONE_PILOT_NO_AUTO_SCREENSHOT"):
         monkeypatch.delenv(key, raising=False)
     return phone
 

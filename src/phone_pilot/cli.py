@@ -1,4 +1,4 @@
-"""Command line: run the MCP server, check the setup, pair over Wi-Fi, print client config."""
+"""Command line: start the connector, pair Wireless debugging, check the setup, and more."""
 
 from __future__ import annotations
 
@@ -7,12 +7,17 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from phone_pilot import __version__
-from phone_pilot.adb import PhoneError, find_adb
+from phone_pilot.adb import PhoneError, find_adb, is_termux
+
+# Connector tool results are capped at ~150k characters, and a base64 image grows by a third.
+CONNECTOR_IMAGE_BUDGET = "80000"
 
 
 def _ok(msg: str) -> None:
@@ -23,43 +28,202 @@ def _bad(msg: str) -> None:
     print(f"  [!!] {msg}")
 
 
-def _server_command() -> tuple[str, list[str]]:
-    """An absolute command that starts the server, for GUI clients that don't share your PATH."""
-    script = Path(sys.argv[0])
-    if script.stem == "phone-pilot" and script.exists():
-        return str(script.resolve()), ["serve"]
-    found = shutil.which("phone-pilot")
-    if found:
-        return str(Path(found).resolve()), ["serve"]
-    return sys.executable, ["-m", "phone_pilot", "serve"]
-
-
-def cmd_config(_args) -> int:
-    command, args = _server_command()
-    env = {}
+def _ask(prompt: str) -> str:
     try:
-        env["PHONE_PILOT_ADB"] = str(Path(find_adb()).resolve())
-    except PhoneError:
-        print("(adb wasn't found; install platform-tools, then run this again)\n", file=sys.stderr)
-    entry = {"command": command, "args": args}
-    if env:
-        entry["env"] = env
-    print("Claude Desktop: add this to claude_desktop_config.json")
-    print("  macOS:   ~/Library/Application Support/Claude/claude_desktop_config.json")
-    print("  Windows: %APPDATA%\\Claude\\claude_desktop_config.json")
-    print("  (or Claude Desktop > Settings > Developer > Edit Config), then restart Claude.\n")
-    print(json.dumps({"mcpServers": {"phone": entry}}, indent=2))
-    env_flags = " ".join(f"-e {k}={shlex.quote(v)}" for k, v in env.items())
-    print("\nClaude Code:")
-    print(f"  claude mcp add --scope user {env_flags} phone -- {shlex.quote(command)} {' '.join(args)}")
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
+# ------------------------------------------------------------------ start (phone + Claude app)
+
+
+def _log_call(name: str, arguments: dict) -> None:
+    shown = []
+    for key, value in arguments.items():
+        if key in ("text", "command"):
+            value = f"<{len(str(value))} chars>"  # don't echo what's typed onto the screen log
+        shown.append(f"{key}={value}")
+    print(f"  {datetime.now():%H:%M:%S}  {name} {' '.join(shown)}".rstrip(), flush=True)
+
+
+def _termux(*command: str, data: str | None = None) -> bool:
+    """Run a Termux helper if it exists. Termux:API helpers hang without the app, hence the timeout."""
+    if not shutil.which(command[0]):
+        return False
+    try:
+        subprocess.run(command, input=data, text=True, timeout=5, capture_output=True)
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _banner(url: str) -> None:
+    line = "=" * 60
+    print(f"\n{line}\n  Connector URL (keep it private - it controls your phone):\n\n{url}\n\n{line}")
+    print(
+        "In the Claude app or claude.ai: Settings > Connectors > Add custom connector,\n"
+        "name it 'Phone', paste the URL, and save. Then, in a chat, ask Claude to do\n"
+        "something on your phone. Leave Termux running in the background.\n"
+    )
+
+
+def cmd_start(args) -> int:
+    from phone_pilot.controller import Controller
+    from phone_pilot.mcp_lite import make_http_server, run_http_in_background
+    from phone_pilot.remote import Tunnel, load_token, save_url, verify
+    from phone_pilot.server import build_server
+
+    os.environ.setdefault("PHONE_PILOT_MAX_IMAGE_BYTES", CONNECTOR_IMAGE_BUDGET)
+    if args.blocked_apps:
+        os.environ["PHONE_PILOT_BLOCKED_APPS"] = args.blocked_apps
+    print(f"phone-pilot {__version__}\n")
+    if _termux("termux-wake-lock"):
+        _ok("holding a wake lock so Android doesn't pause Termux")
+
+    ctl = Controller()
+    ctl.phone.avoid_ports.add(args.port)
+    try:
+        serial = ctl.phone.serial()
+        model = ctl.phone.getprops().get("ro.product.model", "?")
+        _ok(f"connected to the phone ({model}, {serial})")
+    except PhoneError as exc:
+        _bad(str(exc))
+        return 1
+    if args.keep_alive and ctl.phone.local:
+        # Android 12+ kills "phantom" child processes of background apps; Termux's server is one.
+        ctl.phone.shell("settings put global settings_enable_monitor_phantom_procs false")
+        _ok("turned off Android's background child-process limit (keeps this server alive)")
+
+    token = load_token(rotate=args.new_token)
+    path = f"/{token}/mcp"
+    server = build_server(ctl, on_call=_log_call)
+    try:
+        httpd = make_http_server(server, "127.0.0.1", args.port, path)
+    except OSError as exc:
+        _bad(f"port {args.port} is busy ({exc}); is phone-pilot already running? Try --port 8766.")
+        return 1
+    run_http_in_background(httpd)
+    local_url = f"http://127.0.0.1:{args.port}{path}"
+    _ok(f"MCP server listening on 127.0.0.1:{args.port}")
+
+    if args.no_tunnel:
+        print(f"\nLocal URL (no tunnel): {local_url}\n")
+        return _wait_forever(httpd)
+
+    tunnel = Tunnel(args.port)
+    try:
+        while True:
+            print("  ...  opening a Cloudflare tunnel (takes a few seconds)", flush=True)
+            try:
+                public = tunnel.start()
+            except PhoneError as exc:
+                _bad(str(exc))
+                return 1
+            url = public + path
+            problem = verify(url, timeout=float(os.environ.get("PHONE_PILOT_VERIFY_TIMEOUT", 60)))
+            if problem:
+                _bad(f"the tunnel is up but didn't answer yet ({problem}); it may need a minute")
+            else:
+                _ok("checked the public URL end to end")
+            save_url(url)
+            if _termux("termux-clipboard-set", data=url):
+                _ok("copied the connector URL to the clipboard")
+            _banner(url)
+            print("Activity (Ctrl+C to stop):", flush=True)
+            while tunnel.alive():
+                time.sleep(1)
+            print(
+                "\n  [!!] The tunnel stopped. Reopening it; the URL will CHANGE, so update the "
+                "connector in Claude with the new one.",
+                flush=True,
+            )
+            time.sleep(3)
+    except KeyboardInterrupt:
+        print("\nStopping.")
+        return 0
+    finally:
+        tunnel.stop()
+        httpd.shutdown()
+        _termux("termux-wake-unlock")
+
+
+def _wait_forever(httpd) -> int:
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        httpd.shutdown()
+        return 0
+
+
+def cmd_url(args) -> int:
+    from phone_pilot.remote import saved_url
+
+    url = saved_url()
+    if not url:
+        print("No connector URL yet. Run: phone-pilot start", file=sys.stderr)
+        return 1
+    print(url)
     return 0
+
+
+# ------------------------------------------------------------------ pairing & connecting
+
+
+def cmd_pair(args) -> int:
+    from phone_pilot.adb import Phone
+
+    phone = Phone()
+    address = args.address
+    if not address and phone.local:
+        ports = phone.pairing_ports()
+        if ports:
+            address = str(ports[0])
+            print(f"Found the pairing dialog (port {address}).")
+    if not address:
+        hint = "the number after ':' in the dialog" if phone.local else "IP:PORT shown in the dialog"
+        address = _ask(f"Pairing port ({hint}): ")
+    if address.isdigit():
+        address = f"127.0.0.1:{address}"
+    code = args.code or _ask("6-digit pairing code: ")
+    try:
+        out = phone.pair(address, code)
+        print(out)
+        if "success" not in out.lower():
+            return 1
+        if phone.local:
+            time.sleep(1)
+            print(phone.connect_local())
+            print("Paired. Now run: phone-pilot start")
+        else:
+            print("Now run: phone-pilot connect IP:PORT (the address at the top of Wireless debugging)")
+    except PhoneError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_connect(args) -> int:
+    from phone_pilot.controller import Controller
+
+    try:
+        print(Controller().connect(args.address).text)
+    except PhoneError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+# ------------------------------------------------------------------ checks & utilities
 
 
 def cmd_doctor(_args) -> int:
     from phone_pilot.controller import Controller
 
     problems = 0
-    print(f"phone-pilot {__version__}\n\n1. adb")
+    where = "Termux on the phone itself" if is_termux() else "a computer"
+    print(f"phone-pilot {__version__}, running on {where}\n\n1. adb")
     try:
         adb_path = find_adb()
         ctl = Controller()
@@ -71,10 +235,9 @@ def cmd_doctor(_args) -> int:
 
     print("\n2. Phone connection")
     try:
-        devices = ctl.phone.devices()
-        for d in devices:
-            print(f"       {d.serial}  {d.state}  {d.model}")
         serial = ctl.phone.serial()
+        for d in ctl.phone.devices():
+            print(f"       {d.serial}  {d.state}  {d.model}")
         _ok(f"using {serial}")
     except PhoneError as exc:
         _bad(str(exc))
@@ -113,37 +276,56 @@ def cmd_doctor(_args) -> int:
         problems += 1
         _bad(str(exc))
 
+    if is_termux():
+        print("\n6. Connector")
+        if shutil.which("cloudflared"):
+            _ok("cloudflared installed")
+        else:
+            problems += 1
+            _bad("cloudflared missing: pkg install cloudflared")
+
     if "ADBKeyBoard (for emoji/accents) not installed" in info_text:
         print("\n  Tip: install ADBKeyBoard to type emoji and non-Latin text (see README).")
-
     print()
     if problems:
         print(f"{problems} problem(s) found. See README > Troubleshooting.")
         return 1
-    print("All good. Run `phone-pilot config` to print the Claude Desktop / Claude Code setup.")
+    print("All good. Run `phone-pilot start`." if is_termux() else "All good. Run `phone-pilot config`.")
     return 0
 
 
-def cmd_pair(args) -> int:
-    from phone_pilot.adb import Phone
+def _server_command() -> tuple[str, list[str]]:
+    """An absolute command that starts the server, for GUI clients that don't share your PATH."""
+    script = Path(sys.argv[0])
+    if script.stem == "phone-pilot" and script.exists():
+        return str(script.resolve()), ["serve"]
+    found = shutil.which("phone-pilot")
+    if found:
+        return str(Path(found).resolve()), ["serve"]
+    return sys.executable, ["-m", "phone_pilot", "serve"]
 
+
+def cmd_config(_args) -> int:
+    if is_termux():
+        print("On the phone, run `phone-pilot start`: it prints a connector URL for the Claude app.")
+        return 0
+    command, args = _server_command()
+    env = {}
     try:
-        print(Phone().pair(args.address, args.code))
-    except PhoneError as exc:
-        print(exc, file=sys.stderr)
-        return 1
-    print("Now run: phone-pilot connect IP:PORT  (the address at the top of the Wireless debugging screen)")
-    return 0
-
-
-def cmd_connect(args) -> int:
-    from phone_pilot.controller import Controller
-
-    try:
-        print(Controller().connect(args.address).text)
-    except PhoneError as exc:
-        print(exc, file=sys.stderr)
-        return 1
+        env["PHONE_PILOT_ADB"] = str(Path(find_adb()).resolve())
+    except PhoneError:
+        print("(adb wasn't found; install platform-tools, then run this again)\n", file=sys.stderr)
+    entry = {"command": command, "args": args}
+    if env:
+        entry["env"] = env
+    print("Claude Desktop: add this to claude_desktop_config.json")
+    print("  macOS:   ~/Library/Application Support/Claude/claude_desktop_config.json")
+    print("  Windows: %APPDATA%\\Claude\\claude_desktop_config.json")
+    print("  (or Claude Desktop > Settings > Developer > Edit Config), then restart Claude.\n")
+    print(json.dumps({"mcpServers": {"phone": entry}}, indent=2))
+    env_flags = " ".join(f"-e {k}={shlex.quote(v)}" for k, v in env.items())
+    print("\nClaude Code:")
+    print(f"  claude mcp add --scope user {env_flags} phone -- {shlex.quote(command)} {' '.join(args)}")
     return 0
 
 
@@ -174,10 +356,37 @@ def cmd_serve(args) -> int:
     import logging
 
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr, format="phone-pilot: %(message)s")
-    from phone_pilot.server import serve
+    from phone_pilot.mcp_lite import make_http_server, serve_stdio
+    from phone_pilot.server import build_server
 
-    serve()
+    if not args.http:
+        serve_stdio(build_server())
+        return 0
+    from phone_pilot.remote import load_token
+
+    os.environ.setdefault("PHONE_PILOT_MAX_IMAGE_BYTES", CONNECTOR_IMAGE_BUDGET)
+    path = f"/{load_token()}/mcp"
+    httpd = make_http_server(build_server(on_call=_log_call), args.host, args.port, path)
+    print(f"Serving MCP at http://{args.host}:{args.port}{path}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
     return 0
+
+
+def _load_settings_file() -> None:
+    """KEY=VALUE lines from ~/.config/phone-pilot/settings.env (easier than env vars on a phone)."""
+    from phone_pilot.remote import config_dir
+
+    path = config_dir() / "settings.env"
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -186,35 +395,52 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("-s", "--serial", help="device serial to use (default: the only connected one)")
     sub = parser.add_subparsers(dest="command")
 
-    serve = sub.add_parser("serve", help="run the MCP server on stdio (default)")
-    serve.add_argument("--allow-shell", action="store_true", help="add a raw adb shell tool")
-    serve.add_argument("--blocked-apps", help="comma-separated packages Claude may not see or touch")
-    serve.set_defaults(func=cmd_serve)
+    start = sub.add_parser("start", help="on the phone: run the server + tunnel and print the connector URL")
+    start.add_argument("--port", type=int, default=8765)
+    start.add_argument("--new-token", action="store_true", help="make a new secret URL (old URLs stop working)")
+    start.add_argument("--no-tunnel", action="store_true", help="serve on localhost only")
+    start.add_argument("--no-keep-alive", dest="keep_alive", action="store_false",
+                       help="don't change Android's child-process limit")
+    start.add_argument("--blocked-apps", help="comma-separated packages Claude may not see or touch")
+    start.set_defaults(func=cmd_start)
+
+    sub.add_parser("url", help="print the last connector URL").set_defaults(func=cmd_url)
+
+    pair = sub.add_parser("pair", help="pair with Wireless debugging (one time)")
+    pair.add_argument("address", nargs="?", help="pairing PORT (on the phone) or IP:PORT; found automatically if omitted")
+    pair.add_argument("code", nargs="?", help="the 6-digit pairing code (asked for if omitted)")
+    pair.set_defaults(func=cmd_pair)
+
+    connect = sub.add_parser("connect", help="(re)connect over Wireless debugging")
+    connect.add_argument("address", nargs="?", help="IP:PORT (omit to find it automatically)")
+    connect.set_defaults(func=cmd_connect)
 
     sub.add_parser("doctor", help="check adb, the phone connection, screenshots and UI access").set_defaults(
         func=cmd_doctor
     )
-    sub.add_parser("config", help="print Claude Desktop / Claude Code config").set_defaults(func=cmd_config)
 
-    pair = sub.add_parser("pair", help="pair over Wi-Fi with a pairing code (first time only)")
-    pair.add_argument("address", help="IP:PORT shown in the 'Pair device with pairing code' dialog")
-    pair.add_argument("code", help="the 6-digit pairing code")
-    pair.set_defaults(func=cmd_pair)
+    serve = sub.add_parser("serve", help="run the MCP server on stdio (desktop apps) or --http")
+    serve.add_argument("--http", action="store_true", help="serve Streamable HTTP instead of stdio")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--allow-shell", action="store_true", help="add a raw adb shell tool")
+    serve.add_argument("--blocked-apps", help="comma-separated packages Claude may not see or touch")
+    serve.set_defaults(func=cmd_serve)
 
-    connect = sub.add_parser("connect", help="connect over Wi-Fi")
-    connect.add_argument("address", nargs="?", help="IP:PORT from the Wireless debugging screen (omit to discover)")
-    connect.set_defaults(func=cmd_connect)
+    sub.add_parser("config", help="print Claude Desktop / Claude Code config (computers)").set_defaults(
+        func=cmd_config
+    )
 
     shot = sub.add_parser("screenshot", help="save what Claude would see to a file")
     shot.add_argument("output", nargs="?", default="phone.jpg")
     shot.add_argument("--elements", action="store_true", help="number the tappable elements")
     shot.set_defaults(func=cmd_screenshot)
 
+    _load_settings_file()
     args = parser.parse_args(argv)
     if args.serial:
         os.environ["ANDROID_SERIAL"] = args.serial
     if not getattr(args, "func", None):
-        args = parser.parse_args([*(argv or sys.argv[1:]), "serve"])
-        if args.serial:
-            os.environ["ANDROID_SERIAL"] = args.serial
+        default = "start" if is_termux() else "serve"
+        args = parser.parse_args([*(argv if argv is not None else sys.argv[1:]), default])
     sys.exit(args.func(args))

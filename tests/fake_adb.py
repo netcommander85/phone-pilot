@@ -35,6 +35,9 @@ def out(text="", code=0, err=""):
 def screenshot(state) -> bytes:
     from PIL import Image, ImageDraw
 
+    if state.get("screen_file") and state["screen_on"]:
+        return Path(state["screen_file"]).read_bytes()
+
     w, h = (2340, 1080) if state.get("rotation") == 1 else (1080, 2340)
     if not state["screen_on"]:
         img = Image.new("RGB", (w, h), (0, 0, 0))
@@ -160,11 +163,22 @@ def main(argv):
     if argv[:1] == ["pair"]:
         out(f"Successfully paired to {argv[1]} [guid=adb-R5CY12ABCDE-x1y2z3]\n")
     if argv[:1] == ["connect"]:
-        state["devices"].append({"serial": argv[1], "state": "device", "extra": "product:pa2qxxx model:SM_S936B"})
+        accept = state.get("accept_connect")
+        if accept is not None and argv[1] not in accept:
+            out(f"failed to connect to {argv[1]}: Connection refused\n")
+        if argv[1] in [d["serial"] for d in state["devices"]]:
+            out(f"already connected to {argv[1]}\n")
+        state["devices"].append({"serial": argv[1], "state": state.get("connect_state", "device"),
+                                 "extra": "product:pa2qxxx model:SM_S936B"})
         save(state)
         out(f"connected to {argv[1]}\n")
+    if argv[:1] == ["disconnect"]:
+        state["devices"] = [d for d in state["devices"] if d["serial"] != argv[1]]
+        save(state)
+        out(f"disconnected {argv[1]}\n")
     if argv[:2] == ["mdns", "services"]:
-        out("List of discovered mdns services\nadb-R5CY12ABCDE-x1y2z3\t_adb-tls-connect._tcp\t192.168.1.42:37199\n")
+        default = ["adb-R5CY12ABCDE-x1y2z3\t_adb-tls-connect._tcp\t192.168.1.42:37199"]
+        out("List of discovered mdns services\n" + "".join(l + "\n" for l in state.get("mdns", default)))
     serial = None
     if argv[:1] == ["-s"]:
         serial, argv = argv[1], argv[2:]

@@ -12,9 +12,11 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -51,6 +53,40 @@ OFFLINE_HELP = (
     "The phone shows as 'offline' to adb. Unplug and replug the cable (or turn Wireless debugging "
     "off and on), then try again."
 )
+LOCAL_HELP = (
+    "Can't reach this phone's Wireless debugging. Check that:\n"
+    "  - Wi-Fi is connected (Wireless debugging only works on Wi-Fi), and\n"
+    "  - Settings > Developer options > Wireless debugging is ON (One UI turns it off when Wi-Fi "
+    "changes or the phone restarts).\n"
+    "Then call phone_connect, or run `phone-pilot connect` in Termux. If this phone was never "
+    "paired, run `phone-pilot pair` in Termux first."
+)
+
+# Android hands out wireless-debugging ports from the ephemeral range.
+LOCAL_PORT_RANGE = range(30000, 65536)
+
+
+def is_termux() -> bool:
+    """Running on the phone itself (Termux), controlling it over Wireless debugging to localhost."""
+    if os.environ.get("PHONE_PILOT_LOCAL"):
+        return os.environ["PHONE_PILOT_LOCAL"].strip().lower() in {"1", "true", "yes", "on"}
+    return "TERMUX_VERSION" in os.environ or "com.termux" in os.environ.get("PREFIX", "")
+
+
+def scan_local_ports(ports=None, skip: set[int] | None = None) -> list[int]:
+    """Open TCP ports on 127.0.0.1. Closed ports refuse instantly, so a full sweep takes seconds."""
+    skip = skip or set()
+    ports = LOCAL_PORT_RANGE if ports is None else ports
+
+    def probe(port: int) -> int | None:
+        if port in skip:
+            return None
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.3)
+            return port if sock.connect_ex(("127.0.0.1", port)) == 0 else None
+
+    with ThreadPoolExecutor(max_workers=128) as pool:
+        return [p for p in pool.map(probe, ports) if p]
 
 
 def _candidate_adb_paths() -> list[Path]:
@@ -181,10 +217,12 @@ class Adb:
 class Phone:
     """One Android device reached through adb."""
 
-    def __init__(self, adb: Adb | None = None, serial: str | None = None):
+    def __init__(self, adb: Adb | None = None, serial: str | None = None, local: bool | None = None):
         self.adb = adb or Adb()
         self.selected_serial = serial or os.environ.get("ANDROID_SERIAL") or None
         self._auto_serial: str | None = None
+        self.local = is_termux() if local is None else local
+        self.avoid_ports: set[int] = set()  # our own server's port, never adb
 
     # ------------------------------------------------------------------ devices
     def devices(self) -> list[parsing.DeviceEntry]:
@@ -204,6 +242,9 @@ class Phone:
         if len(ready) == 1:
             self._auto_serial = ready[0].serial
             return self._auto_serial
+        if not ready and self.local:
+            self.connect_local()
+            return self.serial()
         if not ready:
             states = {d.state for d in devices}
             if "unauthorized" in states:
@@ -211,6 +252,12 @@ class Phone:
             if "offline" in states:
                 raise PhoneError(OFFLINE_HELP)
             raise PhoneError(NO_DEVICE_HELP)
+        if self.local:
+            # On the phone itself every entry is this same phone (adb also auto-connects it by its
+            # mDNS name); prefer the localhost link.
+            ready.sort(key=lambda d: not d.serial.startswith(("127.0.0.1:", "localhost:")))
+            self._auto_serial = ready[0].serial
+            return self._auto_serial
         listing = ", ".join(f"{d.serial} ({d.model or 'unknown'})" for d in ready)
         raise PhoneError(
             f"Several devices are connected: {listing}. Choose one with phone_devices(select=SERIAL)."
@@ -220,9 +267,15 @@ class Phone:
         serial = self.serial()
         try:
             return self.adb.run(args, serial=serial, timeout=timeout, check=False)
-        except PhoneError:
+        except PhoneError as exc:
             self._auto_serial = None
-            raise
+            if not (self.local and _is_connection_loss(str(exc))):
+                raise
+        # On the phone itself the wireless-debugging link drops now and then (Wi-Fi blips, doze):
+        # reconnect once and retry.
+        self.select(None)
+        self.connect_local()
+        return self.adb.run(args, serial=self.serial(), timeout=timeout, check=False)
 
     def shell(self, command: str, timeout: float = 20) -> str:
         return self._device(["shell", command], timeout).decode("utf-8", "replace")
@@ -240,9 +293,56 @@ class Phone:
     def connect(self, address: str) -> str:
         _check_address(address)
         out = self.adb.text(["connect", address], timeout=20, check=False).strip()
-        if "connected to" in out and "cannot" not in out and "failed" not in out:
+        if _connected(out):
             self.select(address)
         return out
+
+    def connect_local(self) -> str:
+        """Connect adb to this same phone through its own Wireless debugging port."""
+        for d in self.devices():
+            if d.state == "device" and d.serial.startswith(("127.0.0.1:", "localhost:")):
+                self.select(d.serial)
+                return f"already connected to {d.serial}"
+        try:
+            advertised = [int(a.rsplit(":", 1)[1]) for kind, a in self.mdns_services() if "connect" in kind]
+        except PhoneError:
+            advertised = []
+        # Ports the phone announces over mDNS first; otherwise sweep localhost for adbd.
+        result = self._try_local_ports(advertised)
+        if result is None:
+            result = self._try_local_ports(scan_local_ports(skip=self.avoid_ports | set(advertised)))
+        if result is None:
+            raise PhoneError(LOCAL_HELP)
+        return result
+
+    def _try_local_ports(self, ports: list[int]) -> str | None:
+        for port in dict.fromkeys(ports):
+            address = f"127.0.0.1:{port}"
+            try:
+                out = self.adb.text(["connect", address], timeout=8, check=False).strip()
+            except PhoneError:
+                continue
+            if _connected(out):
+                time.sleep(0.5)
+                state = next((d.state for d in self.devices() if d.serial == address), None)
+                if state == "device":
+                    self.select(address)
+                    return f"connected to {address}"
+                if state == "unauthorized":
+                    raise PhoneError(
+                        "This phone's Wireless debugging hasn't authorized Termux yet. Run "
+                        "`phone-pilot pair` in Termux (one time)."
+                    )
+                self.adb.text(["disconnect", address], timeout=8, check=False)
+        return None
+
+    def pairing_ports(self) -> list[int]:
+        """Ports of a 'Pair device with pairing code' dialog that is open right now."""
+        try:
+            services = self.mdns_services()
+        except PhoneError:
+            return []
+        return [int(a.rsplit(":", 1)[1]) for kind, a in services if "pairing" in kind]
 
     def mdns_services(self) -> list[tuple[str, str]]:
         out = self.adb.text(["mdns", "services"], timeout=10, check=False)
@@ -436,6 +536,15 @@ class Phone:
 def _check_package(package: str) -> None:
     if not _PACKAGE_RE.match(package):
         raise PhoneError(f"{package!r} isn't a valid Android package name.")
+
+
+def _connected(output: str) -> bool:
+    low = output.lower()
+    return "connected to" in low and not any(w in low for w in ("cannot", "failed", "unable"))
+
+
+def _is_connection_loss(message: str) -> bool:
+    return message in (NO_DEVICE_HELP, OFFLINE_HELP) or "no longer connected" in message
 
 
 def _check_address(address: str) -> None:
