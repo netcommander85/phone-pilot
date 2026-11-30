@@ -248,3 +248,37 @@ def test_shell_disabled_by_default(ctl):
         ctl.shell("echo hi")
     ctl.settings.allow_shell = True
     assert ctl.shell("echo hi").text.strip() == "hi"
+
+
+# ---- typing robustness: real Android 15 dropped keys from a long burst into a search box ----
+
+
+def test_typing_is_read_back_and_confirmed(ctl, fake):
+    fake.update(foreground="com.samsung.android.messaging")
+    result = ctl.type_text("On my way", screenshot=False)
+    assert "checked: the field shows it correctly" in result.text
+    assert fake.read()["field"] == "On my way"
+
+
+def test_long_text_goes_out_in_short_chunks(ctl, fake):
+    fake.update(foreground="com.samsung.android.messaging")
+    text = "The quick brown fox jumps over the lazy dog, twice!"
+    ctl.type_text(text, screenshot=False)
+    chunks = [c for c in fake.inputs() if c.startswith("input text")]
+    assert len(chunks) == 4 and fake.read()["field"] == text
+
+
+def test_dropped_keys_are_repaired_by_slow_retype(ctl, fake):
+    fake.update(foreground="com.samsung.android.messaging", drop_burst=10)
+    text = "it's 5% off & \"more\" (a|b) $HOME `x` 100%s"
+    result = ctl.type_text(text, screenshot=False)
+    assert fake.read()["field"] == text
+    assert "retyped slowly; checked: correct now" in result.text
+
+
+def test_dropped_keys_with_existing_text_are_reported_not_wiped(ctl, fake):
+    fake.update(foreground="com.samsung.android.messaging", field="Draft: ", drop_burst=10)
+    result = ctl.type_text("see you at the station", screenshot=False)
+    assert fake.read()["field"].startswith("Draft: ")  # the user's text is untouched
+    assert "WARNING: the field shows 'Draft: see you at" in result.text
+    assert not result.text.endswith("..")

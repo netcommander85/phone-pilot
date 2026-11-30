@@ -528,21 +528,61 @@ class Controller:
             notes.append(f"focused {self._describe(target)}")
             time.sleep(0.6)
         if clear:
-            if not self.phone.keycombination("KEYCODE_CTRL_LEFT", "KEYCODE_A"):
-                count = len(target.text) if target and target.text else 80
-                self.phone.keyevent("KEYCODE_MOVE_END")
-                self.phone.keyevent(*["KEYCODE_DEL"] * count)
-            else:
-                self.phone.keyevent("KEYCODE_DEL")
+            self._clear_field(target)
             notes.append("cleared the field")
         if text:
             how = self.phone.type_text(text)
             notes.append(f"typed {len(text)} characters" + (f" {how}" if how else ""))
+            if not how and "\n" not in text and "\t" not in text:
+                notes.append(self._check_typed(text))
         if submit:
             self.phone.keyevent("KEYCODE_ENTER")
             notes.append("pressed enter")
-        message = "; ".join(notes) or "nothing to do"
+        message = ("; ".join(notes) or "nothing to do").rstrip(".")
         return self._after(message[0].upper() + message[1:] + ".", screenshot, settle=0.5)
+
+    def _clear_field(self, target: Element | None) -> None:
+        if not self.phone.keycombination("KEYCODE_CTRL_LEFT", "KEYCODE_A"):
+            count = len(target.text) if target and target.text else 80
+            self.phone.keyevent("KEYCODE_MOVE_END")
+            self.phone.keyevent(*["KEYCODE_DEL"] * count)
+        else:
+            self.phone.keyevent("KEYCODE_DEL")
+
+    def _focused_field(self) -> Element | None:
+        fields = [e for e in self._load_elements() if e.editable]
+        focused = [e for e in fields if e.focused]
+        if focused:
+            return focused[0]
+        return fields[0] if len(fields) == 1 else None
+
+    def _check_typed(self, text: str) -> str:
+        """Read the field back. Apps can drop keys from a fast burst (seen on real Android with
+        search-as-you-type boxes); if that happened, fix it or say so."""
+        time.sleep(0.3)
+        try:
+            field = self._focused_field()
+        except PhoneError:
+            field = None
+        if field is None or field.password:
+            return "couldn't read the field back to check it"
+        if text in field.text:
+            return "checked: the field shows it correctly"
+        if _is_subsequence(field.text, text):
+            # Only our own text is in the field, minus some dropped keys: safe to redo it slowly.
+            self._clear_field(field)
+            self.phone.type_text(text, slow=True)
+            time.sleep(0.3)
+            field = self._focused_field()
+            if field is not None and text in field.text:
+                return "the app dropped some keys, so it was cleared and retyped slowly; checked: correct now"
+            shown = field.text if field is not None else "?"
+            return f"WARNING: even after retyping slowly the field shows {shown!r}; the app may reformat input"
+        return (
+            f"WARNING: the field shows {field.text!r}, which doesn't contain the typed text exactly "
+            "(keys may have been dropped, or the text went elsewhere). Check it; phone_type_text with "
+            "clear=true retypes the whole field."
+        )
 
     def press_key(
         self, key: str, long_press: bool = False, times: int = 1, screenshot: bool | None = None
@@ -650,3 +690,8 @@ class Controller:
         if len(out) > 20000:
             out = out[:20000] + f"\n... ({len(out) - 20000} more characters cut)"
         return Result(out or "(no output)")
+
+
+def _is_subsequence(short: str, long: str) -> bool:
+    chars = iter(long)
+    return all(c in chars for c in short)

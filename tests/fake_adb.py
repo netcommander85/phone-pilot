@@ -4,11 +4,14 @@ State lives in the JSON file named by FAKE_ADB_STATE; every invocation is append
 FAKE_ADB_LOG so tests can assert exactly what would have been sent to the phone.
 """
 
+import base64
 import io
 import json
 import os
 import re
+import shlex
 import sys
+from xml.sax.saxutils import quoteattr
 from pathlib import Path
 
 DATA = Path(__file__).parent / "data"
@@ -53,6 +56,42 @@ def screenshot(state) -> bytes:
     return buf.getvalue()
 
 
+def android_input_text(raw: str) -> str:
+    """Android's `input text` decoding: %s becomes a space."""
+    out, i = [], 0
+    while i < len(raw):
+        if raw[i] == "%" and i + 1 < len(raw) and raw[i + 1] == "s":
+            out.append(" ")
+            i += 2
+        else:
+            out.append(raw[i])
+            i += 1
+    return "".join(out)
+
+
+def type_into_field(state, command: str) -> None:
+    """Model the focused text field. `drop_burst` mimics a search-as-you-type box that loses
+    key events once a single burst gets longer than N characters."""
+    args = shlex.split(command)
+    field = state.get("field", "")
+    if args[1] == "text":
+        typed = android_input_text(args[2])
+        burst = state.get("drop_burst")
+        if burst and len(typed) > burst:
+            typed = typed[:burst]
+        field = "" if state.pop("selected_all", False) else field
+        state["field"] = field + typed
+    elif args[1] == "keycombination" and args[2:] == ["KEYCODE_CTRL_LEFT", "KEYCODE_A"]:
+        state["selected_all"] = True
+    elif args[1] == "keyevent":
+        for key in args[2:]:
+            if key == "KEYCODE_DEL":
+                field = "" if state.pop("selected_all", False) else field[:-1]
+            elif key == "KEYCODE_MOVE_END":
+                state.pop("selected_all", None)
+        state["field"] = field
+
+
 def device(state, command: str):
     fg = state["foreground"]
     command = command.removesuffix(" 2>&1")
@@ -85,8 +124,14 @@ def device(state, command: str):
     if command == "dumpsys battery":
         out("Current Battery Service state:\n  AC powered: false\n  USB powered: true\n  status: 2\n  level: 82\n")
     if "uiautomator dump" in command:
-        name = "messages_ui.xml" if fg == "com.samsung.android.messaging" else "settings_ui.xml"
-        out((DATA / name).read_text())
+        if fg == "com.samsung.android.messaging":
+            xml = (DATA / "messages_ui.xml").read_text()
+            # The message box is a live field: it shows what has been typed, or its hint when empty.
+            field = state.get("field", "")
+            xml = xml.replace('text="Enter message"', f"text={quoteattr(field or 'Enter message')}", 1)
+            xml = re.sub(r'(message_edit_text"[^>]*?)focused="false"', r'\1focused="true"', xml, count=1)
+            out(xml)
+        out((DATA / "settings_ui.xml").read_text())
     if command.startswith("dumpsys notification"):
         out((DATA / "notifications.txt").read_text())
     if command.startswith("cmd package query-activities"):
@@ -118,8 +163,11 @@ def device(state, command: str):
         save(state)
         out("Starting: Intent { act=android.intent.action.VIEW }\n")
     if command.startswith("am broadcast -a ADB_INPUT_B64"):
+        state["field"] = state.get("field", "") + base64.b64decode(command.split()[-1]).decode()
+        save(state)
         out("Broadcasting: Intent { act=ADB_INPUT_B64 }\nBroadcast completed: result=0\n")
     if command.startswith("input "):
+        type_into_field(state, command)
         if "KEYCODE_HOME" in command:
             state["foreground"] = LAUNCHER
         if "KEYCODE_WAKEUP" in command:

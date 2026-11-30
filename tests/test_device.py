@@ -88,7 +88,9 @@ def test_typing_special_characters_lands_exactly(ctl):
     if not editable(ctl):
         pytest.skip("no text field appeared")
     text = "it's 5% off & \"more\" (a|b) $HOME `x` 100%s"
-    ctl.type_text(text, screenshot=False)
+    result = ctl.type_text(text, screenshot=False)
+    print("type_text said:", result.text)  # shows whether keys were dropped and repaired
+    assert "WARNING" not in result.text
     time.sleep(1)
     fields = editable(ctl)
     save("typed", ctl.screenshot())

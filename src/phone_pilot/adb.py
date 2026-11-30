@@ -449,8 +449,13 @@ class Phone:
         out = self.shell(f"input keycombination {' '.join(keycodes)} 2>&1")
         return not re.search(r"error|unknown|usage", out, re.IGNORECASE)
 
-    def type_text(self, text: str) -> str:
-        """Type text into the focused field. Returns "" or a note on how it was typed."""
+    def type_text(self, text: str, slow: bool = False) -> str:
+        """Type text into the focused field. Returns "" or a note on how it was typed.
+
+        `input text` sends key events in a burst, and some apps (search-as-you-type boxes in
+        particular) drop keys from long bursts, so text goes out in short chunks with pauses;
+        `slow` makes them shorter still.
+        """
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         if not text:
             return ""
@@ -459,7 +464,7 @@ class Phone:
             self._adb_keyboard_broadcast(text)
             return "via ADBKeyBoard"
         if _input_text_can_type(text):
-            self._input_text(text)
+            self._input_text(text, chunk=4 if slow else 16, pause=0.15 if slow else 0.05)
             return ""
         if self.has_package(ADB_KEYBOARD_PKG):
             self.shell(f"ime enable {ADB_KEYBOARD_IME}; ime set {ADB_KEYBOARD_IME}")
@@ -482,12 +487,14 @@ class Phone:
         payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
         self.shell(f"am broadcast -a ADB_INPUT_B64 --es msg {payload}")
 
-    def _input_text(self, text: str) -> None:
-        for kind, value in input_text_plan(text):
+    def _input_text(self, text: str, chunk: int = 16, pause: float = 0.05) -> None:
+        for kind, value in input_text_plan(text, chunk=chunk):
             if kind == "key":
                 self.keyevent(value)
             else:
                 self.shell(f"input text {shlex.quote(value)}")
+            if pause:
+                time.sleep(pause)
 
     def launch(self, package: str) -> str:
         _check_package(package)
