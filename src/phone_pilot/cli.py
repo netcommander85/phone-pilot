@@ -58,9 +58,15 @@ def _termux(*command: str, data: str | None = None) -> bool:
         return False
 
 
-def _banner(url: str) -> None:
+def _banner(url: str, permanent: bool = False) -> None:
     line = "=" * 60
     print(f"\n{line}\n  Connector URL (keep it private - it controls your phone):\n\n{url}\n\n{line}")
+    if permanent:
+        print(
+            "This address is permanent (your own Cloudflare relay): set it in your Phone\n"
+            "connector once and it keeps working across restarts. Leave Termux running.\n"
+        )
+        return
     print(
         "In the Claude app or claude.ai: Settings > Connectors > Add custom connector,\n"
         "name it 'Phone', paste the URL, and save. Then, in a chat, ask Claude to do\n"
@@ -68,8 +74,22 @@ def _banner(url: str) -> None:
     )
 
 
+def _stop_on_sigterm() -> None:
+    """Treat `kill` / Termux closing like Ctrl+C, so links shut down cleanly."""
+    import signal
+
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt
+
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop)
+
+
 def cmd_start(args) -> int:
     from phone_pilot.controller import Controller
+
+    _stop_on_sigterm()
     from phone_pilot.mcp_lite import make_http_server, run_http_in_background
     from phone_pilot.remote import Tunnel, explain, load_token, save_url, verify
     from phone_pilot.server import build_server
@@ -94,6 +114,15 @@ def cmd_start(args) -> int:
         # Android 12+ kills "phantom" child processes of background apps; Termux's server is one.
         ctl.phone.shell("settings put global settings_enable_monitor_phantom_procs false")
         _ok("turned off Android's background child-process limit (keeps this server alive)")
+
+    from phone_pilot.relay import load_relay
+
+    relay_cfg = None if args.quick_tunnel else load_relay()
+    if relay_cfg:
+        if args.new_token:
+            _bad("with a relay, rotate secrets with: phone-pilot relay setup --new-token")
+            return 1
+        return _run_relay(relay_cfg, build_server(ctl, on_call=_log_call))
 
     token = load_token(rotate=args.new_token)
     path = f"/{token}/mcp"
@@ -165,10 +194,126 @@ def _wait_forever(httpd) -> int:
         return 0
 
 
+def _run_relay(cfg, server) -> int:
+    import threading
+
+    from phone_pilot.relay import RelayAgent
+
+    def say(message: str) -> None:
+        print(f"  {datetime.now():%H:%M:%S}  relay: {message}", flush=True)
+
+    agent = RelayAgent(cfg, server, say=say)
+    threading.Thread(target=agent.run, name="relay", daemon=True).start()
+    if not agent.connected.wait(30):
+        _bad("couldn't reach your relay yet; still trying in the background")
+    _banner(cfg.connector_url(), permanent=True)
+    print("Activity (Ctrl+C to stop):", flush=True)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        print("\nStopping.")
+        return 0
+    finally:
+        agent.close()
+        _termux("termux-wake-unlock")
+
+
+def cmd_relay_setup(args) -> int:
+    import getpass
+
+    from phone_pilot.relay import (
+        CloudflareAPI, RelayConfig, deploy, ensure_workers_dev, load_relay, new_agent_token,
+        pick_account, save_relay, wait_until_live,
+    )
+    from phone_pilot.remote import load_token
+
+    print("Setting up your permanent phone-pilot address on Cloudflare.\n")
+    token = args.api_token or os.environ.get("CLOUDFLARE_API_TOKEN") or ""
+    if not token:
+        print("Paste your Cloudflare API token (made from the 'Edit Cloudflare Workers' template).")
+        try:
+            token = getpass.getpass("Token (hidden as you paste): ")
+        except (EOFError, KeyboardInterrupt):
+            return 1
+    if not token.strip():
+        _bad("no token given")
+        return 1
+    api = CloudflareAPI(token)
+    try:
+        account, name = pick_account(api, args.account)
+        _ok(f"Cloudflare account: {name or account}")
+        existing = load_relay()
+        agent_token = new_agent_token() if (args.new_token or not existing) else existing.agent_token
+        connector_token = load_token(rotate=args.new_token)
+        deploy(api, account, connector_token, agent_token, say=print)
+        _ok("relay deployed (a Worker named 'phone-pilot' in your account)")
+        subdomain = ensure_workers_dev(api, account)
+        cfg = RelayConfig(base=f"https://phone-pilot.{subdomain}.workers.dev", agent_token=agent_token,
+                          account_id=account)
+        save_relay(cfg)
+        _ok(f"address: {cfg.base}")
+    except PhoneError as exc:
+        _bad(str(exc))
+        return 1
+    if not args.no_wait:
+        print("  ...  waiting for the address to come online (a few minutes the first time)", flush=True)
+        problem = wait_until_live(cfg)
+        if problem:
+            _bad(f"not answering yet ({problem}); it can take a while. `phone-pilot check` tests it later.")
+        else:
+            _ok("the relay answers")
+    _banner(cfg.connector_url(), permanent=True)
+    print("Update your Phone connector to this URL (last time!), then run: phone-pilot start")
+    return 0
+
+
+def cmd_relay_off(args) -> int:
+    from phone_pilot.relay import forget_relay
+
+    if forget_relay():
+        print("Relay turned off; `phone-pilot start` uses a temporary Cloudflare tunnel again.\n"
+              "(The Worker stays in your Cloudflare account; `phone-pilot relay setup` reuses it.)")
+    else:
+        print("No relay was set up.")
+    return 0
+
+
+def _check_relay(cfg) -> int:
+    from phone_pilot.relay import status_request
+    from phone_pilot.remote import _classify
+
+    url = cfg.connector_url()
+    print(f"Connector URL (permanent):\n{url}\n")
+    try:
+        reply = _post_json(url, status_request())
+    except Exception as exc:  # noqa: BLE001
+        _bad(f"can't reach your relay: {_classify(exc).detail}")
+        return 1
+    if reply.get("result", {}).get("connected"):
+        _ok("the relay is up and this phone is connected to it; Claude can reach the phone")
+        return 0
+    _bad("the relay is up, but the phone isn't connected to it. Run `phone-pilot start`.")
+    return 1
+
+
+def _post_json(url: str, payload: dict) -> dict:
+    import urllib.request
+
+    request = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.loads(response.read())
+
+
 def cmd_check(args) -> int:
     """Re-test a running `phone-pilot start`: the local server, then the public URL."""
+    from phone_pilot.relay import load_relay
     from phone_pilot.remote import Check, _post, explain, saved_port, saved_url, verify
 
+    relay_cfg = load_relay()
+    if relay_cfg:
+        return _check_relay(relay_cfg)
     url = saved_url()
     if not url:
         print("No connector URL yet. Run: phone-pilot start", file=sys.stderr)
@@ -182,7 +327,7 @@ def cmd_check(args) -> int:
     except Exception:  # noqa: BLE001
         _bad("phone-pilot isn't running. Start it with `phone-pilot start` (the URL will change).")
         return 1
-    result: Check = verify(url, timeout=args.timeout)
+    result: Check = verify(url, timeout=getattr(args, "timeout", 30))
     (_ok if result.ok else _bad)("public URL " + explain(result))
     if result.ok:
         print("\nIf Claude still can't connect, make sure the connector's URL is exactly the one above.")
@@ -190,9 +335,11 @@ def cmd_check(args) -> int:
 
 
 def cmd_url(args) -> int:
+    from phone_pilot.relay import load_relay
     from phone_pilot.remote import saved_url
 
-    url = saved_url()
+    relay_cfg = load_relay()
+    url = relay_cfg.connector_url() if relay_cfg else saved_url()
     if not url:
         print("No connector URL yet. Run: phone-pilot start", file=sys.stderr)
         return 1
@@ -434,9 +581,22 @@ def main(argv: list[str] | None = None) -> None:
     start.add_argument("--no-keep-alive", dest="keep_alive", action="store_false",
                        help="don't change Android's child-process limit")
     start.add_argument("--blocked-apps", help="comma-separated packages Claude may not see or touch")
+    start.add_argument("--quick-tunnel", action="store_true",
+                       help="use a temporary Cloudflare tunnel even if a relay is set up")
     start.set_defaults(func=cmd_start)
 
-    sub.add_parser("url", help="print the last connector URL").set_defaults(func=cmd_url)
+    sub.add_parser("url", help="print the connector URL").set_defaults(func=cmd_url)
+
+    relay = sub.add_parser("relay", help="a permanent address via your own free Cloudflare account")
+    relay_sub = relay.add_subparsers(dest="relay_command", required=True)
+    setup = relay_sub.add_parser("setup", help="deploy (or update) the relay with a Cloudflare API token")
+    setup.add_argument("--api-token", help="Cloudflare API token (asked for if omitted)")
+    setup.add_argument("--account", help="Cloudflare account ID, if the token sees several")
+    setup.add_argument("--new-token", action="store_true", help="make new secrets (old connector URL stops working)")
+    setup.add_argument("--no-wait", action="store_true", help="don't wait for the new address to come online")
+    setup.set_defaults(func=cmd_relay_setup)
+    relay_sub.add_parser("off", help="go back to temporary tunnels").set_defaults(func=cmd_relay_off)
+    relay_sub.add_parser("status", help="is the relay up and the phone connected?").set_defaults(func=cmd_check)
 
     check = sub.add_parser("check", help="test the running server and its public URL (run in a 2nd Termux session)")
     check.add_argument("--timeout", type=float, default=30, help="seconds to keep retrying the public URL")

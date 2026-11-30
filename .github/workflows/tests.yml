@@ -17,8 +17,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install wrangler (runs the relay in Cloudflare's Worker runtime for the tests)
+        run: |
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/wrangler" wrangler@4
+          echo "PHONE_PILOT_WRANGLER=$RUNNER_TEMP/wrangler/node_modules/.bin/wrangler" >> "$GITHUB_ENV"
       - run: pip install -e ".[dev]"
-      - run: pytest -q
+      - run: pytest -q -rs
 
   android:
     name: Real Android 15 emulator

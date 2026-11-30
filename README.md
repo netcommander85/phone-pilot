@@ -9,7 +9,7 @@ Android 11+ phone.
 phone through Android's built-in Wireless debugging and reaches Claude as a custom connector:
 
 ```
-Claude app / claude.ai ──HTTPS──▶ Cloudflare tunnel ──▶ phone-pilot (Termux) ──adb, Wireless debugging──▶ the same phone
+Claude app / claude.ai ──HTTPS──▶ your Cloudflare relay (or a temporary tunnel) ◀──WebSocket── phone-pilot (Termux) ──adb, Wireless debugging──▶ the same phone
 ```
 
 [![tests](https://github.com/netcommander85/phone-pilot/actions/workflows/tests.yml/badge.svg)](https://github.com/netcommander85/phone-pilot/actions/workflows/tests.yml)
@@ -108,13 +108,39 @@ end, and prints a **connector URL** like
 
 Termux shows each action Claude takes as it happens. Leave it running in the background.
 
+### 7. A permanent address (recommended)
+
+Without this, `phone-pilot start` uses a free temporary Cloudflare tunnel. Its address changes
+on every start, and Cloudflare sometimes refuses new ones (HTTP 429). A free Cloudflare account
+gives you a permanent address instead: a small relay (a Cloudflare Worker) runs in your account,
+and the phone keeps a connection open to it.
+
+1. Create a free account at <https://dash.cloudflare.com/sign-up> and verify your email.
+2. Open <https://dash.cloudflare.com/profile/api-tokens>, tap **Create Token**, then **Use
+   template** next to **Edit Cloudflare Workers**. Under *Account Resources* pick your account
+   and leave the rest. Tap **Continue to summary**, then **Create Token**, and copy it.
+3. In Termux (stop `phone-pilot start` first with Ctrl+C):
+   ```bash
+   phone-pilot relay setup
+   ```
+   Paste the token when asked; the input stays hidden. phone-pilot deploys the relay and prints
+   your permanent connector URL, like `https://phone-pilot.phone-1a2b3c4d.workers.dev/<secret>/mcp`.
+   - The token goes only to Cloudflare and isn't saved. You only need it again to update the relay.
+   - The first time, the new address can take a few minutes to come online.
+4. Update your Phone connector in Claude to that URL. It's the last time you'll need to.
+5. Run `phone-pilot start`. It now connects to your relay and reconnects by itself if Wi-Fi blips.
+
+While the phone is off or Termux isn't running, Claude still sees the Phone tools, and a tool call
+answers "your phone isn't connected" with how to fix it. Everything fits Cloudflare's free plan.
+`phone-pilot relay status` checks the relay and the link; `phone-pilot relay off` goes back to
+temporary tunnels.
+
 ### Day to day
 
 - After a restart, or if Wireless debugging switched off, turn it back on, open Termux and run
   `phone-pilot start`.
-- **The tunnel URL changes every time** `phone-pilot start` runs (free quick tunnels are
-  random), so edit or re-add the connector with the new URL. The secret part stays the same
-  unless you use `--new-token`.
+- With the relay (step 7), the connector URL never changes. Without it, **the tunnel URL changes
+  every time** `phone-pilot start` runs, so you need to update the connector each time.
 - If Claude says the phone isn't connected, Wireless debugging is probably off. Turn it on;
   phone-pilot reconnects by itself.
 
@@ -124,7 +150,11 @@ Your phone holds your messages, money and accounts, so phone-pilot has these gua
 
 - **The connector URL is the key.** Anyone with it can control your phone while
   `phone-pilot start` is running. It contains a 256-bit secret; every request without it gets
-  a 404. Don't share it. Run `phone-pilot start --new-token` to revoke old URLs.
+  a 404. Don't share it. To revoke old URLs, run `phone-pilot start --new-token` (temporary
+  tunnel) or `phone-pilot relay setup --new-token` (relay).
+- **The relay runs in your own Cloudflare account.** It only forwards requests that carry the
+  secret, and the phone connects to it with a second secret of its own. Both are stored as
+  Worker secrets and in Termux's private storage.
 - **Screenshots go to Claude.** Anything on screen while Claude works is sent to the model.
 - **Blocked apps.** List packages Claude must not see or touch (banking, password managers).
   phone-pilot won't screenshot, read, tap or type in them, and hides their notifications:
@@ -175,6 +205,8 @@ phone-pilot switches to it only while typing such text, then switches back to Sa
 | `phone-pilot pair` can't find the dialog | Keep "Pair device with pairing code" open in split screen; type the port when asked |
 | "hasn't authorized Termux yet" | Run `phone-pilot pair` |
 | Termux shows `[Process completed (signal 9)]` | Termux was killed: redo step 3, or turn on Developer options › Disable child process restrictions |
+| `relay setup`: "can't see any Cloudflare account" | Make the token from the **Edit Cloudflare Workers** template, with your account selected |
+| `relay setup`: an error about email or workers.dev | Verify your Cloudflare email, open Workers & Pages in the dashboard once, then run `phone-pilot relay setup` again |
 | Claude can't reach the connector | Open a second Termux session (swipe in from the left edge › New session) and run `phone-pilot check`. It tests the server and the public URL and says what's wrong. Also compare `phone-pilot url` with the connector's URL |
 | "self-check: failed … HTTP 530" at start | The tunnel was still connecting to Cloudflare (common on mobile data); run `phone-pilot check` a minute later |
 | Black screenshots | The screen is off (ask Claude to unlock it) or the app blocks capture |
@@ -201,6 +233,10 @@ Code setup (a local stdio server, no tunnel).
 - **Connecting:** Termux's adb talks to the phone's own Wireless debugging on 127.0.0.1. The
   port comes from mDNS or a quick localhost scan, and phone-pilot reconnects by itself when
   the port changes.
+- **Relay:** `relay_worker.js` is a Cloudflare Worker with a Durable Object. The phone holds a
+  WebSocket to it (hibernation API with auto-answered pings, so it costs nothing while idle).
+  Claude's requests go down the WebSocket, and answers come back up it. `phone-pilot relay setup`
+  deploys it with Cloudflare's REST API, so the phone needs no Node or wrangler.
 - **Serving:** a small dependency-free MCP server (JSON-RPC over Streamable HTTP or stdio),
   checked in the tests against the official MCP SDK client. It installs in seconds on a phone.
 
@@ -215,5 +251,7 @@ pip install -e ".[dev]" && pytest
 ```
 
 `tests/fake_adb.py` stands in for a Galaxy S25+, so the whole stack is tested without a phone.
+The relay tests run `relay_worker.js` in Cloudflare's real runtime with `wrangler dev`; set
+`PHONE_PILOT_WRANGLER` to a wrangler binary to run them.
 `tests/test_device.py` runs against a real device or emulator when
 `PHONE_PILOT_DEVICE_TESTS=1`.
