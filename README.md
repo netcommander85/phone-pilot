@@ -135,10 +135,34 @@ answers "your phone isn't connected" with how to fix it. Everything fits Cloudfl
 `phone-pilot relay status` checks the relay and the link; `phone-pilot relay off` goes back to
 temporary tunnels.
 
+### 8. Start automatically after a reboot
+
+1. Install **Termux:Boot**, the add-on that runs things at startup. Download
+   <https://github.com/netcommander85/phone-pilot/releases/download/termux-boot/termux-boot.apk>,
+   install it, and **open it once**, which lets Android start it after a reboot. This repo builds
+   it from Termux's source with the same public signing key as Termux's GitHub releases, and checks
+   the key before publishing. The F-Droid copy won't install next to Termux from GitHub.
+2. With Wireless debugging on, run this in Termux:
+   ```bash
+   phone-pilot boot install
+   ```
+   It sets up the startup script, adds a **Wireless debugging tile** to Quick Settings, and turns
+   off Android's 7-day expiry of the pairing.
+
+After a restart, phone-pilot starts by itself and connects to your relay. Android usually turns
+Wireless debugging off when the phone restarts, and only you can turn it back on: swipe down, tap
+the **Wireless debugging** tile, and phone-pilot connects within seconds. Until then, Claude is
+told to ask you to do exactly that.
+
+- `phone-pilot log` shows what the startup copy did.
+- `phone-pilot stop` stops it, for example before running `phone-pilot start` by hand. Only one
+  copy runs at a time.
+- `phone-pilot boot remove` turns autostart off.
+
 ### Day to day
 
-- After a restart, or if Wireless debugging switched off, turn it back on, open Termux and run
-  `phone-pilot start`.
+- After a restart, or if Wireless debugging switched off, turn it back on. With autostart
+  (step 8), that's all; otherwise open Termux and run `phone-pilot start`.
 - With the relay (step 7), the connector URL never changes. Without it, **the tunnel URL changes
   every time** `phone-pilot start` runs, so you need to update the connector each time.
 - If Claude says the phone isn't connected, Wireless debugging is probably off. Turn it on;

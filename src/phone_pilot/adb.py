@@ -63,7 +63,12 @@ LOCAL_HELP = (
 )
 
 # Android hands out wireless-debugging ports from the ephemeral range.
-LOCAL_PORT_RANGE = range(30000, 65536)
+def _port_range() -> range:
+    low, _, high = os.environ.get("PHONE_PILOT_LOCAL_PORTS", "30000-65535").partition("-")
+    return range(int(low), int(high or low) + 1)
+
+
+LOCAL_PORT_RANGE = _port_range()
 
 
 def is_termux() -> bool:

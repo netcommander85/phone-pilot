@@ -1,0 +1,60 @@
+# Builds Termux:Boot (the add-on that runs phone-pilot after a reboot) from Termux's own source
+# and publishes it as a download in this repo. Termux:Boot only ships on F-Droid, whose copies
+# can't be installed next to Termux from GitHub (different signing keys). This build uses the
+# same public test key as Termux's GitHub releases, and the job checks that before publishing.
+name: termux-boot
+
+on:
+  push:
+    paths: [".github/workflows/termux-boot.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get Termux:Boot's source
+        uses: actions/checkout@v4
+        with:
+          repository: termux/termux-boot
+          path: termux-boot
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build (debug build = signed with Termux's public GitHub key)
+        working-directory: termux-boot
+        run: ./gradlew assembleDebug --no-daemon
+      - name: Check it's signed like Termux from GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "$(ls termux-boot/app/build/outputs/apk/debug/*.apk | head -1)" termux-boot.apk
+          gh release download -R termux/termux-app --pattern '*arm64-v8a.apk' -O termux-app.apk
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner"
+          boot=$("$APKSIGNER" verify --print-certs termux-boot.apk | grep 'SHA-256 digest')
+          app=$("$APKSIGNER" verify --print-certs termux-app.apk | grep 'SHA-256 digest')
+          echo "Termux:Boot: $boot"
+          echo "Termux:      $app"
+          test -n "$boot" && test "$boot" = "$app"
+          echo "SOURCE_COMMIT=$(git -C termux-boot rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "CERT=${boot##*: }" >> "$GITHUB_ENV"
+      - name: Publish as a release of this repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="Termux:Boot built from https://github.com/termux/termux-boot/commit/$SOURCE_COMMIT
+          Signed with Termux's public GitHub key (certificate SHA-256 $CERT), so it installs next to
+          Termux from https://github.com/termux/termux-app/releases.
+
+          On the phone: download termux-boot.apk below, install it, and open it once. Then run
+          \`phone-pilot boot install\` in Termux."
+          if gh release view termux-boot -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit termux-boot -R "$GITHUB_REPOSITORY" --notes "$notes"
+          else
+            gh release create termux-boot -R "$GITHUB_REPOSITORY" --title "Termux:Boot for phone-pilot" --notes "$notes"
+          fi
+          gh release upload termux-boot termux-boot.apk -R "$GITHUB_REPOSITORY" --clobber

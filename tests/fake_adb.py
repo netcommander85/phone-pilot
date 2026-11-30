@@ -176,6 +176,22 @@ def device(state, command: str):
             out("Error: Unknown command: keycombination\n")
         save(state)
         out("")
+    if command.startswith("settings put global "):
+        _, _, _, key, value = command.split(maxsplit=4)
+        state.setdefault("settings", {})[key] = value
+        save(state)
+        out("")
+    if command.startswith("pm enable "):
+        component = shlex.split(command)[2]
+        if not state.get("tile_supported", True):
+            out(f"Error: java.lang.IllegalArgumentException: Unknown component: {component}\n")
+        state.setdefault("enabled_components", []).append(component)
+        save(state)
+        out(f"Component {{{component}}} new state: enabled\n")
+    if command.startswith("cmd statusbar add-tile "):
+        state.setdefault("tiles", []).append(shlex.split(command)[3])
+        save(state)
+        out("")
     if command == "wm dismiss-keyguard":
         if not state.get("secure_lock"):
             state["locked"] = False

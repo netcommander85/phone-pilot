@@ -291,3 +291,36 @@ def test_phone_dropping_mid_request_fails_fast(relay_setup):
     assert time.monotonic() - started < 10
     reply = json.loads(result["reply"][1])
     assert reply["result"]["isError"] and "isn't connected" in reply["result"]["content"][0]["text"]
+
+
+def test_after_reboot_start_waits_for_wireless_debugging(relay_setup, fake):
+    """`start --wait` (what Termux:Boot runs): the relay link comes up at once; tool calls explain
+    that Wireless debugging is off; once it's switched on, the phone connects by itself."""
+    import sys
+
+    relay.save_relay(relay_setup)
+    fake.update(devices=[], mdns=[], accept_connect=[])  # just rebooted: Wireless debugging off
+    log = Path(fake.env["PHONE_PILOT_HOME"]) / "boot.log"
+    env = {**os.environ, **fake.env, "PYTHONUNBUFFERED": "1", "PHONE_PILOT_PING_EVERY": "0.5",
+           "PHONE_PILOT_LOCAL": "1", "PHONE_PILOT_LOCAL_PORTS": "1-1", "PHONE_PILOT_WAIT_INTERVAL": "0.5"}
+    proc = subprocess.Popen([sys.executable, "-m", "phone_pilot", "start", "--wait", "--log", str(log)], env=env)
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "phone_info", "arguments": {}}}
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and "connected to the relay" not in (log.read_text() if log.exists() else ""):
+            time.sleep(0.3)
+        assert "waiting for the phone" in log.read_text()
+        result = json.loads(post(relay_setup.connector_url(), call)[1])["result"]
+        assert result["isError"] and "Wireless debugging is ON" in result["content"][0]["text"]
+
+        # The user taps the Wireless debugging tile:
+        fake.update(mdns=["adb-R5CY\t_adb-tls-connect._tcp\t192.168.1.42:41234"], accept_connect=["127.0.0.1:41234"])
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and "connected to the phone" not in log.read_text():
+            time.sleep(0.3)
+        assert "connected to the phone (SM-S936B, 127.0.0.1:41234)" in log.read_text()
+        result = json.loads(post(relay_setup.connector_url(), call)[1])["result"]
+        assert not result["isError"] and "Galaxy S25+" in result["content"][0]["text"]
+    finally:
+        proc.terminate()
+        proc.wait(10)

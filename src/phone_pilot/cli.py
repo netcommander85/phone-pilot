@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -86,10 +87,81 @@ def _stop_on_sigterm() -> None:
             signal.signal(getattr(signal, name), stop)
 
 
+def _single_instance():
+    """Hold a lock for as long as this `start` runs. None if another one already holds it."""
+    from phone_pilot.remote import config_dir
+
+    try:
+        import fcntl
+    except ImportError:  # Windows: no flock; nothing starts phone-pilot twice there anyway
+        return object()
+    path = config_dir() / "running.pid"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"{os.getpid()}\n")
+    handle.flush()
+    return handle
+
+
+def _log_to(path: str) -> None:
+    """Send all output to a file (for runs started at boot, with nobody watching)."""
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() and target.stat().st_size > 1_000_000:
+        target.replace(target.with_name(target.name + ".1"))
+    stream = open(target, "a", buffering=1, encoding="utf-8")
+    sys.stdout = sys.stderr = stream
+    print(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} phone-pilot start =====")
+
+
+def _connect_phone(ctl, keep_alive: bool):
+    """True once adb reaches the phone; otherwise the PhoneError explaining why not."""
+    with ctl.lock:
+        try:
+            serial = ctl.phone.serial()
+            model = ctl.phone.getprops().get("ro.product.model", "?")
+        except PhoneError as exc:
+            return exc
+        _ok(f"connected to the phone ({model}, {serial})")
+        if keep_alive and ctl.phone.local:
+            # Android 12+ kills "phantom" child processes of background apps; Termux's server is one.
+            ctl.phone.shell("settings put global settings_enable_monitor_phantom_procs false")
+            _ok("turned off Android's background child-process limit (keeps this server alive)")
+    return True
+
+
+def _wait_for_phone(ctl, keep_alive: bool, first_error) -> None:
+    """After a reboot Wireless debugging is usually off; keep trying until it's back on."""
+    reason = str(first_error).splitlines()[0]
+    print(f"  {datetime.now():%H:%M:%S}  waiting for the phone ({reason})", flush=True)
+    print("             Turn on Wireless debugging (Quick Settings tile) and it connects by itself.", flush=True)
+    interval = float(os.environ.get("PHONE_PILOT_WAIT_INTERVAL", 15))
+    started = time.monotonic()
+    while _connect_phone(ctl, keep_alive) is not True:
+        # Check less often after the first ten minutes to go easy on the battery.
+        time.sleep(interval if time.monotonic() - started < 600 else interval * 4)
+
+
 def cmd_start(args) -> int:
+    import threading
+
     from phone_pilot.controller import Controller
 
     _stop_on_sigterm()
+    lock = _single_instance()
+    if lock is None:
+        _bad("phone-pilot is already running (maybe it was started at boot). "
+             "`phone-pilot check` tests it; `phone-pilot stop` stops it.")
+        return 1
+    if args.log:
+        _log_to(args.log)
     from phone_pilot.mcp_lite import make_http_server, run_http_in_background
     from phone_pilot.remote import Tunnel, explain, load_token, save_url, verify
     from phone_pilot.server import build_server
@@ -101,27 +173,26 @@ def cmd_start(args) -> int:
     if _termux("termux-wake-lock"):
         _ok("holding a wake lock so Android doesn't pause Termux")
 
-    ctl = Controller()
-    ctl.phone.avoid_ports.add(args.port)
-    try:
-        serial = ctl.phone.serial()
-        model = ctl.phone.getprops().get("ro.product.model", "?")
-        _ok(f"connected to the phone ({model}, {serial})")
-    except PhoneError as exc:
-        _bad(str(exc))
-        return 1
-    if args.keep_alive and ctl.phone.local:
-        # Android 12+ kills "phantom" child processes of background apps; Termux's server is one.
-        ctl.phone.shell("settings put global settings_enable_monitor_phantom_procs false")
-        _ok("turned off Android's background child-process limit (keeps this server alive)")
-
     from phone_pilot.relay import load_relay
 
+    ctl = Controller()
+    ctl.phone.avoid_ports.add(args.port)
     relay_cfg = None if args.quick_tunnel else load_relay()
-    if relay_cfg:
-        if args.new_token:
-            _bad("with a relay, rotate secrets with: phone-pilot relay setup --new-token")
+    if relay_cfg and args.new_token:
+        _bad("with a relay, rotate secrets with: phone-pilot relay setup --new-token")
+        return 1
+    status = _connect_phone(ctl, args.keep_alive)
+    if status is not True:
+        if not args.wait:
+            _bad(str(status))
             return 1
+        if relay_cfg:
+            # Be reachable through the relay right away; Claude gets a clear "turn on Wireless
+            # debugging" from the tools until the phone is back.
+            threading.Thread(target=_wait_for_phone, args=(ctl, args.keep_alive, status), daemon=True).start()
+        else:
+            _wait_for_phone(ctl, args.keep_alive, status)
+    if relay_cfg:
         return _run_relay(relay_cfg, build_server(ctl, on_call=_log_call))
 
     token = load_token(rotate=args.new_token)
@@ -332,6 +403,124 @@ def cmd_check(args) -> int:
     if result.ok:
         print("\nIf Claude still can't connect, make sure the connector's URL is exactly the one above.")
     return 0 if result.ok else 1
+
+
+def cmd_stop(args) -> int:
+    import signal
+
+    from phone_pilot.remote import config_dir
+
+    if _single_instance_free():
+        print("phone-pilot isn't running.")
+        return 0
+    try:
+        pid = int((config_dir() / "running.pid").read_text().split()[0])
+        os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError, IndexError) as exc:
+        _bad(f"couldn't stop it ({exc})")
+        return 1
+    for _ in range(40):
+        time.sleep(0.25)
+        if _single_instance_free():
+            _ok(f"stopped phone-pilot (process {pid})")
+            return 0
+    _bad(f"process {pid} didn't stop; try again, or close Termux")
+    return 1
+
+
+def _single_instance_free() -> bool:
+    handle = _single_instance()
+    if handle is None:
+        return False
+    if hasattr(handle, "close"):
+        handle.close()
+    return True
+
+
+BOOT_SCRIPT = """#!/data/data/com.termux/files/usr/bin/sh
+# Run by Termux:Boot after the phone restarts. Installed by `phone-pilot boot install`;
+# remove it with `phone-pilot boot remove`.
+termux-wake-lock
+exec {python} -m phone_pilot start --wait --log {log}
+"""
+BOOT_APK_URL = "https://github.com/netcommander85/phone-pilot/releases/download/termux-boot/termux-boot.apk"
+WIFI_TILE = "com.android.settings/.development.qstile.DevelopmentTiles$WirelessDebugging"
+
+
+def _boot_paths():
+    from phone_pilot.remote import config_dir
+
+    return Path.home() / ".termux" / "boot" / "phone-pilot", config_dir() / "boot.log"
+
+
+def cmd_boot_install(args) -> int:
+    import shlex as _shlex
+
+    from phone_pilot.adb import Phone
+
+    script, log = _boot_paths()
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(BOOT_SCRIPT.format(python=_shlex.quote(sys.executable), log=_shlex.quote(str(log))))
+    script.chmod(0o700)
+    _ok(f"boot script written: {script}")
+
+    phone = Phone()
+    try:
+        phone.serial()
+    except PhoneError as exc:
+        _bad(f"couldn't reach the phone to finish setup ({str(exc).splitlines()[0]}).")
+        print("       Turn on Wireless debugging and run `phone-pilot boot install` again.")
+        return 1
+
+    has_boot = phone.has_package("com.termux.boot")
+    if has_boot:
+        _ok("Termux:Boot is installed")
+    else:
+        _bad("Termux:Boot isn't installed yet. Download and install it:")
+        print(f"       {BOOT_APK_URL}")
+        print("       then open it once (that lets Android start it after a reboot).")
+
+    # Android otherwise forgets the Wireless debugging pairing after 7 days without use.
+    phone.shell("settings put global adb_allowed_connection_time 0")
+    _ok("turned off the 7-day expiry of the Wireless debugging pairing")
+
+    # A one-tap Wireless debugging switch in Quick Settings, for after reboots.
+    tile = _shlex.quote(WIFI_TILE)
+    enabled = phone.shell(f"pm enable {tile} 2>&1")
+    added = phone.shell(f"cmd statusbar add-tile {tile} 2>&1")
+    if "new state: enabled" in enabled.lower() and not re.search(
+        r"error|exception|unknown|no shell command|not found|usage", added, re.I
+    ):
+        _ok("added a Wireless debugging tile to Quick Settings (swipe down twice to see it)")
+    else:
+        _bad("couldn't add the Quick Settings tile automatically. Add it yourself: Settings > "
+             "Developer options > Quick settings developer tiles > Wireless debugging, then "
+             "edit Quick Settings and drag it in.")
+
+    print("\nAfter a restart: phone-pilot starts by itself and connects to your relay. If Wireless")
+    print("debugging is off, tap its Quick Settings tile; phone-pilot connects within seconds.")
+    print("`phone-pilot log` shows what it did; `phone-pilot boot remove` undoes this.")
+    return 0 if has_boot else 1
+
+
+def cmd_boot_remove(args) -> int:
+    script, _ = _boot_paths()
+    if script.exists():
+        script.unlink()
+        _ok("phone-pilot won't start at boot any more")
+    else:
+        print("It wasn't set to start at boot.")
+    return 0
+
+
+def cmd_log(args) -> int:
+    _, log = _boot_paths()
+    if not log.exists():
+        print("No log yet (it's written when phone-pilot starts at boot).")
+        return 1
+    lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    print("\n".join(lines[-args.lines:]))
+    return 0
 
 
 def cmd_url(args) -> int:
@@ -583,9 +772,23 @@ def main(argv: list[str] | None = None) -> None:
     start.add_argument("--blocked-apps", help="comma-separated packages Claude may not see or touch")
     start.add_argument("--quick-tunnel", action="store_true",
                        help="use a temporary Cloudflare tunnel even if a relay is set up")
+    start.add_argument("--wait", action="store_true",
+                       help="if the phone isn't reachable yet (e.g. right after a reboot), wait for it")
+    start.add_argument("--log", help="write output to this file (used when started at boot)")
     start.set_defaults(func=cmd_start)
 
     sub.add_parser("url", help="print the connector URL").set_defaults(func=cmd_url)
+    sub.add_parser("stop", help="stop a running phone-pilot (e.g. the one started at boot)").set_defaults(
+        func=cmd_stop
+    )
+    log = sub.add_parser("log", help="show the log of the phone-pilot started at boot")
+    log.add_argument("-n", "--lines", type=int, default=40)
+    log.set_defaults(func=cmd_log)
+
+    boot = sub.add_parser("boot", help="start phone-pilot automatically after the phone restarts")
+    boot_sub = boot.add_subparsers(dest="boot_command", required=True)
+    boot_sub.add_parser("install", help="set it up (needs the Termux:Boot app)").set_defaults(func=cmd_boot_install)
+    boot_sub.add_parser("remove", help="stop starting at boot").set_defaults(func=cmd_boot_remove)
 
     relay = sub.add_parser("relay", help="a permanent address via your own free Cloudflare account")
     relay_sub = relay.add_subparsers(dest="relay_command", required=True)
